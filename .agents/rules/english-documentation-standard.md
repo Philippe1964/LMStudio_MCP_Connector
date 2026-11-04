@@ -13,3 +13,4 @@ All project deliverables must systematically use **English** as their primary an
 - Ensures international accessibility, maintainability, and open-source readiness.
 - Aligns with modern Model Context Protocol (MCP) standards and global developer tooling ecosystems.
 - Prevents bilingual inconsistencies across documentation, codebases, and user interfaces.
+
