@@ -50,7 +50,7 @@ export function runAllChecks(includeTests = true) {
   if (includeTests) {
     steps.push({
       label: "Unit & Integration Tests (node --test)",
-      command: `"${nodeBin}" --test dist/tests/**/*.test.js`,
+      command: `"${nodeBin}" --test dist/tests`,
     });
   }
 

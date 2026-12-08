@@ -37,8 +37,8 @@
     "install:linux": "bash scripts/install-linux.sh",
     "install:macos": "bash scripts/install-macos.sh",
     "install:windows": "powershell -ExecutionPolicy Bypass -File scripts/install-windows.ps1",
-    "test": "node --test dist/tests/**/*.test.js",
-    "test:src": "tsc && node --test dist/tests/**/*.test.js",
+    "test": "node --test dist/tests",
+    "test:src": "tsc && node --test dist/tests",
     "quality-gate": "node scripts/quality_gate_hook.js --cli",
     "wiki:sync": "node scripts/sync-wiki.js",
     "prepublishOnly": "npm run build && npm run test"
