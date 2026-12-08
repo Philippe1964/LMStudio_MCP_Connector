@@ -1,0 +1,18 @@
+# [AI-GENERATED FILE]
+# This file was generated with the assistance of AI
+# (Google Antigravity / Gemini 3.8 Flash & LM Studio local).
+#
+# Standalone Docker Compose for deploying the MCP Load Tester against any Local or Production Connector
+
+services:
+  mcp-load-tester:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lmstudio-mcp-load-tester
+    ports:
+      - "${LOAD_TESTER_HOST_PORT:-9125}:9125"
+    environment:
+      LOAD_TESTER_PORT: "9125"
+      TARGET_CONNECTOR_URL: "${TARGET_CONNECTOR_URL:-http://192.168.0.108:9123}"
+    restart: unless-stopped

@@ -8,6 +8,7 @@
  */
 
 import type { InstanceConfig } from "./types.js";
+import { getDefaultPersistFilePath, loadPersistedInstances } from "./persistence.js";
 
 export interface ServerConfig {
   baseUrl: string;
@@ -21,6 +22,7 @@ export interface ServerConfig {
   instances: InstanceConfig[];
   healthCheckIntervalMs: number;
   maxConsecutiveFailures: number;
+  persistFilePath?: string | undefined;
 }
 
 export const DEFAULT_BASE_URL = "http://127.0.0.1:1234";
@@ -53,6 +55,11 @@ export function parseInstancesString(raw: string): InstanceConfig[] {
                 ? (obj["roles"] as InstanceConfig["roles"])
                 : ["all"],
               priority: typeof obj["priority"] === "number" ? obj["priority"] : 1,
+              persisted: typeof obj["persisted"] === "boolean" ? obj["persisted"] : undefined,
+              maxContextTokens:
+                typeof obj["maxContextTokens"] === "number" && obj["maxContextTokens"] > 0
+                  ? Math.floor(obj["maxContextTokens"])
+                  : undefined,
             });
           }
         }
@@ -101,6 +108,7 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
     ? parseInt(process.env.LMSTUDIO_HEALTH_INTERVAL_MS, 10)
     : DEFAULT_HEALTH_CHECK_INTERVAL_MS;
   let maxConsecutiveFailures = DEFAULT_MAX_CONSECUTIVE_FAILURES;
+  let persistFilePath = getDefaultPersistFilePath();
 
   let instances: InstanceConfig[] = [];
   if (process.env.LMSTUDIO_INSTANCES) {
@@ -171,6 +179,12 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
     } else if (arg.startsWith("--embed-model=")) {
       fallbackEmbedModel = arg.split("=")[1] ?? fallbackEmbedModel;
     }
+    // Persist file flag: --persist-file <path>
+    else if (arg === "--persist-file" && argv[i + 1]) {
+      persistFilePath = argv[++i]!;
+    } else if (arg.startsWith("--persist-file=")) {
+      persistFilePath = arg.split("=")[1] ?? persistFilePath;
+    }
     // Timeout flags: --timeout, -t
     else if ((arg === "--timeout" || arg === "-t") && argv[i + 1]) {
       const parsed = parseInt(argv[++i]!, 10);
@@ -187,7 +201,19 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
   // Clean trailing slashes
   baseUrl = baseUrl.replace(/\/+$/, "");
 
-  // If no instances explicitly defined, register default baseUrl as primary instance
+  // Merge persisted instances saved across restarts (without duplicating explicit CLI/env IDs)
+  const persistedInstances = loadPersistedInstances(persistFilePath);
+  if (persistedInstances.length > 0) {
+    const existingIds = new Set(instances.map((i) => i.id));
+    for (const pInst of persistedInstances) {
+      if (!existingIds.has(pInst.id)) {
+        instances.push(pInst);
+        existingIds.add(pInst.id);
+      }
+    }
+  }
+
+  // If no instances explicitly defined or persisted, register default baseUrl as primary instance
   if (instances.length === 0) {
     instances.push({
       id: "primary",
@@ -210,5 +236,6 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
     instances,
     healthCheckIntervalMs,
     maxConsecutiveFailures,
+    persistFilePath,
   };
 }

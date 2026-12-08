@@ -113,14 +113,21 @@ export async function executeTool(
 
       try {
         const response = isPool
-          ? await (target as PoolManager).executeWithFailover("chat", async (client) => {
+          ? await (target as PoolManager).executeWithFailover("chat", async (client, instance) => {
               const model = requestedModel || (await client.getDefaultModel("chat"));
-              return client.chatCompletion({
+              const res = await client.chatCompletion({
                 model,
                 messages,
                 temperature,
                 max_tokens: maxTokens,
               });
+              if (res.usage && typeof res.usage.total_tokens === "number") {
+                (target as PoolManager).recordContextUsage(
+                  instance.config.id,
+                  res.usage.total_tokens
+                );
+              }
+              return res;
             })
           : await (async () => {
               const client = target as LmStudioClient;
@@ -245,10 +252,20 @@ export async function executeTool(
 
       try {
         const result = isPool
-          ? await (target as PoolManager).executeWithFailover("embeddings", async (client) => {
-              const model = requestedModel || (await client.getDefaultModel("embedding"));
-              return client.generateEmbedding({ model, input });
-            })
+          ? await (target as PoolManager).executeWithFailover(
+              "embeddings",
+              async (client, instance) => {
+                const model = requestedModel || (await client.getDefaultModel("embedding"));
+                const res = await client.generateEmbedding({ model, input });
+                if (res.usage && typeof res.usage.total_tokens === "number") {
+                  (target as PoolManager).recordContextUsage(
+                    instance.config.id,
+                    res.usage.total_tokens
+                  );
+                }
+                return res;
+              }
+            )
           : await (async () => {
               const client = target as LmStudioClient;
               const model = requestedModel || (await client.getDefaultModel("embedding"));
@@ -294,12 +311,25 @@ export async function executeTool(
         ];
 
         for (const inst of report.instances) {
-          lines.push(`• [${inst.config.id}] ${inst.config.url}`);
+          const persistLabel = inst.config.persisted ? " [persisted]" : "";
+          const ctxUsed =
+            inst.metrics.contextUsedTokens !== undefined
+              ? String(inst.metrics.contextUsedTokens)
+              : "0";
+          const ctxMax =
+            inst.metrics.contextMaxTokens !== undefined
+              ? String(inst.metrics.contextMaxTokens)
+              : "unknown";
+          lines.push(`• [${inst.config.id}] ${inst.config.url}${persistLabel}`);
           lines.push(`  Status: ${inst.health} | Latency: ${inst.metrics.latencyMs}ms`);
           lines.push(`  Roles: ${inst.config.roles.join(", ")}`);
+          lines.push(`  Context: ${ctxUsed} / ${ctxMax} tokens`);
           lines.push(
             `  Requests: ${inst.metrics.totalRequests} OK / ${inst.metrics.failedRequests} errors`
           );
+          if (inst.metrics.lastError) {
+            lines.push(`  Last Error: ${inst.metrics.lastError}`);
+          }
           lines.push(
             `  Models: ${inst.metrics.loadedModels.length > 0 ? inst.metrics.loadedModels.join(", ") : "None"}`
           );

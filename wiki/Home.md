@@ -8,6 +8,11 @@
 
 ## 🧭 Documentation Index
 
+### User Manuals
+- [User Manual — LM Studio MCP Connector](User-Manual-MCP-Connector) — Complete operational guide: Docker deployment, Web GUI, context size (`used/max`), failover logs, and reboot-safe instance persistence.
+- [User Manual — MCP Load Tester & Diagnostics](User-Manual-Load-Tester) — Complete guide to load testing (local & production), load-balancing fairness analysis, and automated root-cause diagnostics.
+
+### Architecture & Engineering Reference
 1. [Architecture Overview v2.0](Architecture-v2) — End-to-end component overview, Stdio/HTTP data flows, and the transparent bridge.
 2. [Multi-Instance & Load Balancing](Multi-Instance-and-Load-Balancing) — PoolManager, Least-Connections load balancing, and role-based routing (`chat`, `embeddings`).
 3. [Resilience & Remote Fallback](Failover-and-Resilience) — Circuit Breaker, seamless failover, and the Antigravity Remote Fallback Directive.

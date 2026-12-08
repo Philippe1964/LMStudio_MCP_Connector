@@ -1,0 +1,21 @@
+{
+  "name": "lmstudio-mcp-load-tester",
+  "version": "1.0.0",
+  "description": "Standalone Web UI & Docker Load Testing Suite for LM Studio MCP Connector (Local & Production)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "test": "node --test dist/tests",
+    "test:src": "tsc && node --test dist/tests"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

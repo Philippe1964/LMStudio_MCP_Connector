@@ -111,27 +111,161 @@ export class LmStudioClient {
     return this.request<LmStudioEmbeddingResponse>("/v1/embeddings", "POST", payload);
   }
 
+  private async probeJson<T>(
+    endpoint: string,
+    method: "GET" | "POST" = "GET",
+    body?: unknown,
+    probeTimeoutMs = 2500
+  ): Promise<T | null> {
+    const url = `${this.baseUrl}${endpoint}`;
+    const controller = new AbortController();
+    const effectiveTimeout = Math.min(this.timeoutMs, probeTimeoutMs);
+    const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
+
+    try {
+      const options: RequestInit = {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        signal: controller.signal,
+      };
+      if (body !== undefined) {
+        options.body = JSON.stringify(body);
+      }
+      const response = await fetch(url, options);
+      if (!response.ok) return null;
+      return (await response.json()) as T;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  /**
+   * Attempts to detect the active or maximum context window size (in tokens)
+   * across LM Studio (/api/v0/models), Ollama (/api/ps, /api/show), and OpenAI /v1/models metadata.
+   */
+  public async detectContextMaxTokens(
+    modelsData?: LmStudioModelsResponse
+  ): Promise<number | undefined> {
+    const models = modelsData?.data || [];
+    const primaryModelId =
+      models.find((m) => m.id && !m.id.toLowerCase().includes("embed"))?.id || models[0]?.id;
+
+    // 1. Check OpenAI /v1/models metadata if directly exposed
+    for (const m of models) {
+      const candidate = m.context_length ?? m.max_context_length;
+      if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
+        return Math.floor(candidate);
+      }
+    }
+
+    // 2. Try LM Studio native API (/api/v0/models)
+    const lmStudioNative = await this.probeJson<{
+      data?: Array<{
+        id?: string;
+        state?: string;
+        loaded_context_length?: number;
+        max_context_length?: number;
+      }>;
+    }>("/api/v0/models", "GET");
+
+    if (lmStudioNative && Array.isArray(lmStudioNative.data) && lmStudioNative.data.length > 0) {
+      const loaded =
+        lmStudioNative.data.find((m) => m.state === "loaded" && m.id === primaryModelId) ||
+        lmStudioNative.data.find((m) => m.state === "loaded") ||
+        lmStudioNative.data.find((m) => m.id === primaryModelId) ||
+        lmStudioNative.data[0];
+
+      const ctx = loaded?.loaded_context_length ?? loaded?.max_context_length;
+      if (typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0) {
+        return Math.floor(ctx);
+      }
+    }
+
+    // 3. Try Ollama running processes API (/api/ps)
+    const ollamaPs = await this.probeJson<{
+      models?: Array<{
+        name?: string;
+        model?: string;
+        context_length?: number;
+      }>;
+    }>("/api/ps", "GET");
+
+    if (ollamaPs && Array.isArray(ollamaPs.models) && ollamaPs.models.length > 0) {
+      const active =
+        ollamaPs.models.find((m) => m.name === primaryModelId || m.model === primaryModelId) ||
+        ollamaPs.models[0];
+      if (
+        typeof active?.context_length === "number" &&
+        Number.isFinite(active.context_length) &&
+        active.context_length > 0
+      ) {
+        return Math.floor(active.context_length);
+      }
+    }
+
+    // 4. Fallback to Ollama model info API (POST /api/show)
+    if (primaryModelId) {
+      const ollamaShow = await this.probeJson<{
+        parameters?: string;
+        model_info?: Record<string, unknown>;
+      }>("/api/show", "POST", { name: primaryModelId });
+
+      if (ollamaShow) {
+        if (typeof ollamaShow.parameters === "string") {
+          const match = ollamaShow.parameters.match(/\bnum_ctx\s+(\d+)/i);
+          if (match && match[1]) {
+            const parsed = parseInt(match[1], 10);
+            if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+          }
+        }
+        if (ollamaShow.model_info && typeof ollamaShow.model_info === "object") {
+          for (const [key, value] of Object.entries(ollamaShow.model_info)) {
+            if (
+              key.endsWith(".context_length") &&
+              typeof value === "number" &&
+              Number.isFinite(value) &&
+              value > 0
+            ) {
+              return Math.floor(value);
+            }
+          }
+        }
+      }
+    }
+
+    return undefined;
+  }
+
   public async checkHealth(): Promise<HealthCheckResult> {
     const startTime = Date.now();
     try {
       const modelsData = await this.listModels();
       const latencyMs = Date.now() - startTime;
       const models = modelsData.data || [];
+      const contextMaxTokens = await this.detectContextMaxTokens(modelsData);
       return {
         status: "ONLINE",
         endpoint: this.baseUrl,
         latencyMs,
         activeModelsCount: models.length,
         modelNames: models.map((m) => m.id),
+        contextMaxTokens,
       };
     } catch (err: unknown) {
       const latencyMs = Date.now() - startTime;
+      const errorMsg = err instanceof Error ? err.message : String(err);
       return {
         status: "OFFLINE",
         endpoint: this.baseUrl,
         latencyMs,
         activeModelsCount: 0,
         modelNames: [],
+        error: errorMsg,
       };
     }
   }

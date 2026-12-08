@@ -1,3 +1,8 @@
+### User Manuals
+
+- [MCP Connector User Manual](User-Manual-MCP-Connector)
+- [MCP Load Tester User Manual](User-Manual-Load-Tester)
+
 ### Documentation Wiki
 
 - [Home](Home)

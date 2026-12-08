@@ -74,7 +74,7 @@ export class DaemonServer {
 
   private getHtmlDashboard(): string {
     return `<!DOCTYPE html>
-<html lang="fr">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -121,6 +121,82 @@ export class DaemonServer {
     .badge-online { background: rgba(63, 185, 80, 0.15); color: var(--success); border: 1px solid var(--success); }
     .badge-offline { background: rgba(248, 81, 73, 0.15); color: var(--danger); border: 1px solid var(--danger); }
     .badge-degraded { background: rgba(210, 153, 34, 0.15); color: var(--warning); border: 1px solid var(--warning); }
+    .badge-persisted { background: rgba(88, 166, 255, 0.12); color: var(--primary); border: 1px solid rgba(88, 166, 255, 0.4); font-size: 0.65rem; padding: 2px 6px; border-radius: 10px; margin-left: 6px; vertical-align: middle; }
+    .context-box {
+      padding: 8px 10px;
+      background: rgba(0,0,0,0.22);
+      border-radius: 6px;
+      font-size: 0.8rem;
+    }
+    .context-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 5px;
+      color: var(--text-muted);
+    }
+    .context-bar {
+      width: 100%;
+      height: 6px;
+      background: #21262d;
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .context-fill {
+      height: 100%;
+      background: var(--primary);
+      transition: width 0.25s ease;
+    }
+    .context-fill.warn { background: var(--warning); }
+    .context-fill.danger { background: var(--danger); }
+    .last-error-box {
+      font-size: 0.78rem;
+      font-family: monospace;
+      color: #ff9492;
+      background: rgba(248, 81, 73, 0.1);
+      border: 1px solid rgba(248, 81, 73, 0.35);
+      border-radius: 6px;
+      padding: 6px 8px;
+      word-break: break-word;
+    }
+    .logs-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 32px;
+      max-height: 320px;
+      overflow-y: auto;
+    }
+    .log-row {
+      display: grid;
+      grid-template-columns: 78px 130px 1fr;
+      gap: 10px;
+      padding: 8px 6px;
+      border-bottom: 1px solid rgba(48, 54, 61, 0.6);
+      font-size: 0.82rem;
+      align-items: start;
+    }
+    .log-row:last-child { border-bottom: none; }
+    .log-time { font-family: monospace; color: var(--text-muted); }
+    .log-msg { font-family: monospace; word-break: break-word; }
+    .log-event { font-size: 0.7rem; padding: 2px 6px; border-radius: 4px; font-weight: 600; text-transform: uppercase; display: inline-block; }
+    .log-error { background: rgba(248, 81, 73, 0.15); color: var(--danger); border: 1px solid rgba(248, 81, 73, 0.4); }
+    .log-warn { background: rgba(210, 153, 34, 0.15); color: var(--warning); border: 1px solid rgba(210, 153, 34, 0.4); }
+    .log-info { background: rgba(63, 185, 80, 0.15); color: var(--success); border: 1px solid rgba(63, 185, 80, 0.4); }
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 16px;
+      font-size: 0.88rem;
+      color: var(--text);
+    }
+    .checkbox-row input[type="checkbox"] {
+      width: auto;
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
     .metrics-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
@@ -282,6 +358,14 @@ export class DaemonServer {
     </div>
 
     <div class="section-title">
+      <span>Failover &amp; Error Logs</span>
+      <button class="btn btn-secondary" style="font-size:0.8rem; padding:5px 10px;" onclick="clearLogs()">Clear Logs</button>
+    </div>
+    <div class="logs-card" id="logsContainer">
+      <div style="color: var(--text-muted); font-size: 0.85rem;">No failover or error events recorded.</div>
+    </div>
+
+    <div class="section-title">
       <span>Add a New Instance</span>
     </div>
     <div class="form-card">
@@ -307,13 +391,34 @@ export class DaemonServer {
               <option value="embeddings">Embeddings Only</option>
             </select>
           </div>
+          <div>
+            <label>Max Context Tokens (optional)</label>
+            <input type="number" id="instMaxContext" min="256" step="256" placeholder="Auto-detected">
+          </div>
         </div>
+        <label class="checkbox-row" for="instPersist">
+          <input type="checkbox" id="instPersist" checked>
+          <span>Persist across restarts (save instance to local configuration file)</span>
+        </label>
         <button type="submit" class="btn">＋ Add Instance to Pool</button>
       </form>
     </div>
   </div>
 
   <script>
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function formatNumber(n) {
+      return typeof n === "number" ? n.toLocaleString("en-US") : "—";
+    }
+
     async function fetchState() {
       try {
         const res = await fetch("/api/status");
@@ -323,6 +428,32 @@ export class DaemonServer {
       } catch (err) {
         console.error("Fetch status failed:", err);
       }
+    }
+
+    function renderLogs(logs) {
+      const container = document.getElementById("logsContainer");
+      if (!logs || logs.length === 0) {
+        container.innerHTML = '<div style="color: var(--text-muted); font-size: 0.85rem;">No failover or error events recorded.</div>';
+        return;
+      }
+
+      container.innerHTML = logs.map(entry => {
+        const timeStr = entry.timestamp ? new Date(entry.timestamp).toLocaleTimeString("en-GB") : "";
+        const levelClass = entry.level === "error" ? "log-error" : entry.level === "warn" ? "log-warn" : "log-info";
+        const routeInfo = entry.failoverToInstanceId
+          ? ' → <strong>' + escapeHtml(entry.failoverToInstanceId) + '</strong>'
+          : '';
+        const latencyInfo = typeof entry.latencyMs === "number" ? ' (' + entry.latencyMs + 'ms)' : '';
+        return \`
+          <div class="log-row">
+            <div class="log-time">\${escapeHtml(timeStr)}</div>
+            <div><span class="log-event \${levelClass}">\${escapeHtml(entry.event)}</span></div>
+            <div class="log-msg">
+              <strong>[\${escapeHtml(entry.instanceId)}]</strong>\${routeInfo}\${latencyInfo}: \${escapeHtml(entry.message)}
+            </div>
+          </div>
+        \`;
+      }).join("");
     }
 
     function updateUI(report) {
@@ -361,29 +492,55 @@ export class DaemonServer {
         card.className = "instance-card";
 
         const models = inst.activeModelNames && inst.activeModelNames.length > 0
-          ? inst.activeModelNames.map(m => '<span class="model-tag">' + m + '</span>').join("")
+          ? inst.activeModelNames.map(m => '<span class="model-tag">' + escapeHtml(m) + '</span>').join("")
           : '<em style="color:var(--text-muted);font-size:0.8rem">No models detected</em>';
+
+        const ctxUsed = typeof inst.metrics.contextUsedTokens === "number" ? inst.metrics.contextUsedTokens : 0;
+        const ctxMax = typeof inst.metrics.contextMaxTokens === "number" ? inst.metrics.contextMaxTokens : null;
+        const ctxPct = ctxMax && ctxMax > 0 ? Math.min(100, (ctxUsed / ctxMax) * 100) : 0;
+        const ctxFillClass = ctxPct >= 90 ? "danger" : ctxPct >= 70 ? "warn" : "";
+        const ctxLabel = ctxMax
+          ? formatNumber(ctxUsed) + " / " + formatNumber(ctxMax) + " (" + ctxPct.toFixed(1) + "%)"
+          : formatNumber(ctxUsed) + " / —";
+
+        const persistedBadge = inst.config.persisted
+          ? '<span class="badge-persisted" title="Saved to local config file">PERSISTED</span>'
+          : '';
+
+        const lastErrorHtml = inst.metrics.lastError
+          ? '<div class="last-error-box">Last error: ' + escapeHtml(inst.metrics.lastError) + '</div>'
+          : '';
 
         card.innerHTML = \`
           <div class="instance-header">
-            <span class="instance-title">\${inst.config.name || inst.config.id}</span>
-            <span class="badge \${badgeClass}">\${inst.health}</span>
+            <span class="instance-title">\${escapeHtml(inst.config.name || inst.config.id)}\${persistedBadge}</span>
+            <span class="badge \${badgeClass}">\${escapeHtml(inst.health)}</span>
           </div>
-          <div class="instance-url">\${inst.config.url}</div>
-          <div style="font-size:0.8rem; color:var(--text-muted)">Roles: <strong>\${inst.config.roles.join(", ")}</strong></div>
+          <div class="instance-url">\${escapeHtml(inst.config.url)}</div>
+          <div style="font-size:0.8rem; color:var(--text-muted)">Roles: <strong>\${escapeHtml(inst.config.roles.join(", "))}</strong></div>
+          <div class="context-box">
+            <div class="context-header">
+              <span>Context (used / max)</span>
+              <strong style="color:var(--text)">\${ctxLabel}</strong>
+            </div>
+            <div class="context-bar">
+              <div class="context-fill \${ctxFillClass}" style="width: \${ctxPct.toFixed(1)}%"></div>
+            </div>
+          </div>
           <div class="instance-stats">
             <div>Latency: <strong>\${inst.metrics.latencyMs || 0} ms</strong></div>
             <div>In-Flight: <strong>\${inst.metrics.inFlightRequests || 0}</strong></div>
             <div>Success: <strong>\${inst.metrics.totalRequests || 0}</strong></div>
             <div>Errors: <strong style="color:var(--danger)">\${inst.metrics.failedRequests || 0}</strong></div>
           </div>
+          \${lastErrorHtml}
           <div>
             <div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:4px;">Loaded Models:</div>
             \${models}
           </div>
           <div style="margin-top:auto; display:flex; gap:8px;">
-            <button class="btn btn-secondary" style="font-size:0.8rem; padding:4px 8px;" onclick="checkInstance('\${inst.config.id}')">Test</button>
-            <button class="btn btn-danger" style="font-size:0.8rem; padding:4px 8px; margin-left:auto;" onclick="removeInstance('\${inst.config.id}')">Delete</button>
+            <button class="btn btn-secondary" style="font-size:0.8rem; padding:4px 8px;" onclick="checkInstance('\${escapeHtml(inst.config.id)}')">Test</button>
+            <button class="btn btn-danger" style="font-size:0.8rem; padding:4px 8px; margin-left:auto;" onclick="removeInstance('\${escapeHtml(inst.config.id)}')">Delete</button>
           </div>
         \`;
         container.appendChild(card);
@@ -392,6 +549,12 @@ export class DaemonServer {
       document.getElementById("inFlightCount").textContent = inFlight;
       document.getElementById("totalRequests").textContent = totalReq;
       document.getElementById("failedRequests").textContent = failedReq;
+      renderLogs(report.recentLogs || []);
+    }
+
+    async function clearLogs() {
+      await fetch("/api/logs", { method: "DELETE" });
+      await fetchState();
     }
 
     async function checkAll() {
@@ -416,6 +579,9 @@ export class DaemonServer {
       const name = document.getElementById("instName").value.trim();
       const url = document.getElementById("instUrl").value.trim();
       const role = document.getElementById("instRole").value;
+      const persist = document.getElementById("instPersist").checked;
+      const maxCtxRaw = document.getElementById("instMaxContext").value.trim();
+      const maxContextTokens = maxCtxRaw ? parseInt(maxCtxRaw, 10) : undefined;
 
       await fetch("/api/instances", {
         method: "POST",
@@ -425,13 +591,16 @@ export class DaemonServer {
           name: name || undefined,
           url,
           roles: role === "all" ? ["all"] : [role],
-          priority: 1
+          priority: 1,
+          persist,
+          maxContextTokens: maxContextTokens && !Number.isNaN(maxContextTokens) ? maxContextTokens : undefined
         })
       });
 
       document.getElementById("instId").value = "";
       document.getElementById("instName").value = "";
       document.getElementById("instUrl").value = "";
+      document.getElementById("instMaxContext").value = "";
       await fetchState();
     }
 
@@ -489,6 +658,21 @@ export class DaemonServer {
             return;
           }
 
+          // 2b. Failover & Error Logs REST API
+          if (method === "GET" && pathname === "/api/logs") {
+            const limitParam = url.searchParams.get("limit");
+            const parsedLimit = limitParam ? parseInt(limitParam, 10) : 50;
+            const limit = !Number.isNaN(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 100) : 50;
+            this.sendJson(res, 200, { logs: this.pool.getLogs(limit) });
+            return;
+          }
+
+          if (method === "DELETE" && pathname === "/api/logs") {
+            this.pool.clearLogs();
+            this.sendJson(res, 200, { success: true });
+            return;
+          }
+
           // 3. Trigger Health Check All
           if (method === "POST" && pathname === "/api/healthcheck") {
             const report = await this.pool.forceCheckAll();
@@ -510,11 +694,18 @@ export class DaemonServer {
           // 5. Add or Update Instance
           if (method === "POST" && pathname === "/api/instances") {
             const body = await this.parseBody(req);
-            const data = JSON.parse(body) as Partial<InstanceConfig>;
+            const data = JSON.parse(body) as Partial<InstanceConfig> & { persist?: boolean };
             if (!data.id || !data.url) {
               this.sendJson(res, 400, { error: "Missing required fields: id, url" });
               return;
             }
+
+            const persistFlag =
+              typeof data.persist === "boolean"
+                ? data.persist
+                : typeof data.persisted === "boolean"
+                  ? data.persisted
+                  : undefined;
 
             const config: InstanceConfig = {
               id: data.id,
@@ -522,11 +713,20 @@ export class DaemonServer {
               url: data.url.replace(/\/+$/, ""),
               roles: Array.isArray(data.roles) && data.roles.length > 0 ? data.roles : ["all"],
               priority: typeof data.priority === "number" ? data.priority : 1,
+              persisted: persistFlag === true ? true : undefined,
+              maxContextTokens:
+                typeof data.maxContextTokens === "number" && data.maxContextTokens > 0
+                  ? Math.floor(data.maxContextTokens)
+                  : undefined,
             };
 
-            this.pool.addOrUpdateInstance(config);
+            this.pool.addOrUpdateInstance(config, { persist: persistFlag });
             await this.pool.checkInstanceHealth(config.id);
-            this.sendJson(res, 201, { success: true, instance: config });
+            this.sendJson(res, 201, {
+              success: true,
+              instance: config,
+              persisted: persistFlag === true,
+            });
             return;
           }
 

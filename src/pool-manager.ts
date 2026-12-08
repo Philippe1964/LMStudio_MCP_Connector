@@ -10,7 +10,13 @@
 import { EventEmitter } from "node:events";
 import { LmStudioClient } from "./lmstudio-client.js";
 import type { ServerConfig } from "./config.js";
+import {
+  getDefaultPersistFilePath,
+  removePersistedInstance,
+  savePersistedInstance,
+} from "./persistence.js";
 import type {
+  FailoverLogEntry,
   InstanceConfig,
   InstanceHealth,
   InstanceMetrics,
@@ -19,6 +25,8 @@ import type {
   PoolStatusReport,
 } from "./types.js";
 import { REMOTE_FALLBACK_DIRECTIVE } from "./types.js";
+
+const MAX_LOG_ENTRIES = 100;
 
 export class AllInstancesUnavailableError extends Error {
   public readonly report: PoolStatusReport;
@@ -41,17 +49,53 @@ export interface ManagedInstance extends InstanceRuntimeState {
 
 export class PoolManager extends EventEmitter {
   private readonly config: ServerConfig;
+  private readonly persistFilePath: string;
   private readonly instances = new Map<string, ManagedInstance>();
+  private readonly logs: FailoverLogEntry[] = [];
+  private logSeq = 0;
   private healthIntervalTimer: NodeJS.Timeout | null = null;
   private isDestroyed = false;
 
   constructor(config: ServerConfig) {
     super();
     this.config = config;
+    this.persistFilePath = config.persistFilePath ?? getDefaultPersistFilePath();
 
     for (const instConfig of config.instances) {
       this.registerInstance(instConfig);
     }
+  }
+
+  public getLogs(limit = 50): FailoverLogEntry[] {
+    if (limit <= 0) return [];
+    return this.logs.slice(0, limit).map((entry) => ({ ...entry }));
+  }
+
+  public clearLogs(): void {
+    this.logs.length = 0;
+    this.emitChange();
+  }
+
+  private recordLog(entry: Omit<FailoverLogEntry, "id" | "timestamp">): void {
+    const fullEntry: FailoverLogEntry = {
+      id: `log-${Date.now()}-${++this.logSeq}`,
+      timestamp: new Date().toISOString(),
+      ...entry,
+    };
+    this.logs.unshift(fullEntry);
+    if (this.logs.length > MAX_LOG_ENTRIES) {
+      this.logs.length = MAX_LOG_ENTRIES;
+    }
+    if (!this.isDestroyed) {
+      this.emit("logAdded", fullEntry);
+    }
+  }
+
+  public recordContextUsage(instanceId: string, usedTokens: number): void {
+    const instance = this.instances.get(instanceId);
+    if (!instance || !Number.isFinite(usedTokens) || usedTokens < 0) return;
+    instance.metrics.contextUsedTokens = Math.floor(usedTokens);
+    this.emitChange();
   }
 
   private registerInstance(instConfig: InstanceConfig): ManagedInstance {
@@ -74,6 +118,7 @@ export class PoolManager extends EventEmitter {
       inFlightRequests: 0,
       latencyMs: 0,
       loadedModels: [],
+      contextMaxTokens: instConfig.maxContextTokens,
     };
 
     const managed: ManagedInstance = {
@@ -88,14 +133,27 @@ export class PoolManager extends EventEmitter {
     return managed;
   }
 
-  public addOrUpdateInstance(instConfig: InstanceConfig): void {
-    const existing = this.instances.get(instConfig.id);
+  public addOrUpdateInstance(
+    instConfig: InstanceConfig,
+    options?: { persist?: boolean | undefined }
+  ): void {
+    const shouldPersist = options?.persist ?? instConfig.persisted;
+    const normalizedConfig: InstanceConfig = {
+      ...instConfig,
+      url: instConfig.url.replace(/\/+$/, ""),
+      persisted: shouldPersist === true ? true : undefined,
+    };
+
+    const existing = this.instances.get(normalizedConfig.id);
     if (existing) {
-      existing.config = instConfig;
+      existing.config = normalizedConfig;
+      if (normalizedConfig.maxContextTokens !== undefined) {
+        existing.metrics.contextMaxTokens = normalizedConfig.maxContextTokens;
+      }
       // Re-instantiate client if URL changed
-      if (existing.client.getBaseUrl() !== instConfig.url) {
+      if (existing.client.getBaseUrl() !== normalizedConfig.url) {
         existing.client = new LmStudioClient({
-          baseUrl: instConfig.url,
+          baseUrl: normalizedConfig.url,
           fallbackChatModel: this.config.fallbackChatModel,
           fallbackEmbedModel: this.config.fallbackEmbedModel,
           timeoutMs: this.config.timeoutMs,
@@ -108,16 +166,29 @@ export class PoolManager extends EventEmitter {
         });
         existing.health = "UNKNOWN";
         existing.consecutiveFailures = 0;
+        existing.metrics.contextUsedTokens = undefined;
+        existing.metrics.contextMaxTokens = normalizedConfig.maxContextTokens;
       }
     } else {
-      this.registerInstance(instConfig);
+      this.registerInstance(normalizedConfig);
     }
+
+    if (options?.persist === true) {
+      savePersistedInstance(normalizedConfig, this.persistFilePath);
+    } else if (options?.persist === false) {
+      removePersistedInstance(normalizedConfig.id, this.persistFilePath);
+    }
+
     this.emitChange();
   }
 
   public removeInstance(id: string): boolean {
+    const existing = this.instances.get(id);
     const deleted = this.instances.delete(id);
     if (deleted) {
+      if (existing?.config.persisted) {
+        removePersistedInstance(id, this.persistFilePath);
+      }
       this.emitChange();
     }
     return deleted;
@@ -150,6 +221,7 @@ export class PoolManager extends EventEmitter {
       activeCount,
       totalCount,
       allOffline,
+      recentLogs: this.getLogs(50),
     };
   }
 
@@ -227,9 +299,14 @@ export class PoolManager extends EventEmitter {
 
     const errors: Array<{ instanceId: string; url: string; error: string }> = [];
 
-    for (const instance of executionQueue) {
+    for (let idx = 0; idx < executionQueue.length; idx++) {
+      const instance = executionQueue[idx];
+      if (!instance) continue;
+      const nextCandidate = executionQueue[idx + 1];
+
       instance.metrics.inFlightRequests++;
       const startTime = Date.now();
+      const previousHealth = instance.health;
 
       try {
         const result = await operation(instance.client, instance);
@@ -240,12 +317,33 @@ export class PoolManager extends EventEmitter {
         instance.metrics.totalRequests++;
         instance.consecutiveFailures = 0;
         instance.health = "ONLINE";
+        instance.metrics.lastError = undefined;
+        instance.metrics.lastErrorAt = undefined;
+
+        if (previousHealth === "OFFLINE" || previousHealth === "DEGRADED") {
+          this.recordLog({
+            level: "info",
+            event: "recovered",
+            instanceId: instance.config.id,
+            instanceName: instance.config.name,
+            url: instance.config.url,
+            role,
+            message: `Instance recovered from ${previousHealth} and completed ${role} request.`,
+            latencyMs: latency,
+          });
+        }
 
         return result;
       } catch (err: unknown) {
+        const latency = Date.now() - startTime;
         const errMsg = err instanceof Error ? err.message : String(err);
         instance.metrics.failedRequests++;
         instance.consecutiveFailures++;
+        instance.metrics.lastError = errMsg;
+        instance.metrics.lastErrorAt = Date.now();
+
+        const circuitJustOpened =
+          instance.consecutiveFailures === this.config.maxConsecutiveFailures;
 
         if (instance.consecutiveFailures >= this.config.maxConsecutiveFailures) {
           instance.health = "OFFLINE";
@@ -259,6 +357,31 @@ export class PoolManager extends EventEmitter {
           error: errMsg,
         });
 
+        this.recordLog({
+          level: nextCandidate ? "warn" : "error",
+          event: nextCandidate ? "failover" : "request_failed",
+          instanceId: instance.config.id,
+          instanceName: instance.config.name,
+          url: instance.config.url,
+          role,
+          message: errMsg,
+          latencyMs: latency,
+          failoverToInstanceId: nextCandidate?.config.id,
+        });
+
+        if (circuitJustOpened) {
+          this.recordLog({
+            level: "error",
+            event: "circuit_open",
+            instanceId: instance.config.id,
+            instanceName: instance.config.name,
+            url: instance.config.url,
+            role,
+            message: `Circuit breaker opened after ${instance.consecutiveFailures} consecutive failures: ${errMsg}`,
+            latencyMs: latency,
+          });
+        }
+
         console.error(
           `[lmstudio-pool] Instance '${instance.config.id}' (${instance.config.url}) failed: ${errMsg}. Trying next instance...`
         );
@@ -270,6 +393,18 @@ export class PoolManager extends EventEmitter {
 
     // If all candidates in queue failed:
     const errorDetails = errors.map((e) => `• ${e.instanceId} (${e.url}): ${e.error}`).join("\n");
+    const lastFailed = executionQueue[executionQueue.length - 1];
+    this.recordLog({
+      level: "error",
+      event: "all_offline",
+      instanceId: lastFailed?.config.id ?? "pool",
+      instanceName: lastFailed?.config.name,
+      url: lastFailed?.config.url ?? "pool",
+      role,
+      message: `All ${executionQueue.length} instance(s) failed for role '${role}'. Remote LLM fallback triggered.`,
+    });
+    this.emitChange();
+
     throw new AllInstancesUnavailableError(
       this.getPoolReport(),
       `All ${executionQueue.length} LM Studio instances failed for role '${role}':\n${errorDetails}`
@@ -283,6 +418,9 @@ export class PoolManager extends EventEmitter {
     const instance = this.instances.get(id);
     if (!instance) return;
 
+    const previousHealth = instance.health;
+    const previousError = instance.metrics.lastError;
+
     try {
       const health = await instance.client.checkHealth();
       instance.metrics.lastCheckedAt = Date.now();
@@ -292,18 +430,66 @@ export class PoolManager extends EventEmitter {
         instance.health = "ONLINE";
         instance.consecutiveFailures = 0;
         instance.metrics.loadedModels = health.modelNames;
+        if (health.contextMaxTokens !== undefined) {
+          instance.metrics.contextMaxTokens = health.contextMaxTokens;
+        } else if (instance.config.maxContextTokens !== undefined) {
+          instance.metrics.contextMaxTokens = instance.config.maxContextTokens;
+        }
+        instance.metrics.lastError = undefined;
+        instance.metrics.lastErrorAt = undefined;
+
+        if (previousHealth === "OFFLINE" || previousHealth === "DEGRADED") {
+          this.recordLog({
+            level: "info",
+            event: "recovered",
+            instanceId: instance.config.id,
+            instanceName: instance.config.name,
+            url: instance.config.url,
+            message: `Health check recovered (${health.activeModelsCount} model(s) loaded).`,
+            latencyMs: health.latencyMs,
+          });
+        }
       } else {
+        const errMsg = health.error || "Health check failed (instance unreachable)";
         instance.consecutiveFailures++;
+        instance.metrics.lastError = errMsg;
+        instance.metrics.lastErrorAt = Date.now();
         if (instance.consecutiveFailures >= this.config.maxConsecutiveFailures) {
           instance.health = "OFFLINE";
         } else {
           instance.health = "DEGRADED";
         }
+
+        if (previousHealth !== "OFFLINE" || previousError !== errMsg) {
+          this.recordLog({
+            level: instance.health === "OFFLINE" ? "error" : "warn",
+            event: "health_check_failed",
+            instanceId: instance.config.id,
+            instanceName: instance.config.name,
+            url: instance.config.url,
+            message: errMsg,
+            latencyMs: health.latencyMs,
+          });
+        }
       }
-    } catch {
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       instance.metrics.lastCheckedAt = Date.now();
       instance.consecutiveFailures++;
       instance.health = "OFFLINE";
+      instance.metrics.lastError = errMsg;
+      instance.metrics.lastErrorAt = Date.now();
+
+      if (previousHealth !== "OFFLINE" || previousError !== errMsg) {
+        this.recordLog({
+          level: "error",
+          event: "health_check_failed",
+          instanceId: instance.config.id,
+          instanceName: instance.config.name,
+          url: instance.config.url,
+          message: errMsg,
+        });
+      }
     }
   }
 

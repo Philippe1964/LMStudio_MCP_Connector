@@ -73,6 +73,8 @@ export interface LmStudioModel {
   id: string;
   object: string;
   owned_by?: string;
+  context_length?: number;
+  max_context_length?: number;
 }
 
 export interface LmStudioModelsResponse {
@@ -133,6 +135,8 @@ export interface HealthCheckResult {
   latencyMs: number;
   activeModelsCount: number;
   modelNames: string[];
+  contextMaxTokens?: number | undefined;
+  error?: string | undefined;
 }
 
 export type InstanceRole = "chat" | "embeddings" | "all";
@@ -144,6 +148,8 @@ export interface InstanceConfig {
   url: string;
   roles: InstanceRole[];
   priority?: number | undefined;
+  persisted?: boolean | undefined;
+  maxContextTokens?: number | undefined;
 }
 
 export interface InstanceMetrics {
@@ -153,6 +159,33 @@ export interface InstanceMetrics {
   latencyMs: number;
   lastCheckedAt?: number | undefined;
   loadedModels: string[];
+  contextUsedTokens?: number | undefined;
+  contextMaxTokens?: number | undefined;
+  lastError?: string | undefined;
+  lastErrorAt?: number | undefined;
+}
+
+export type FailoverLogLevel = "error" | "warn" | "info";
+export type FailoverLogEvent =
+  | "request_failed"
+  | "failover"
+  | "circuit_open"
+  | "all_offline"
+  | "health_check_failed"
+  | "recovered";
+
+export interface FailoverLogEntry {
+  id: string;
+  timestamp: string;
+  level: FailoverLogLevel;
+  event: FailoverLogEvent;
+  instanceId: string;
+  instanceName?: string | undefined;
+  url: string;
+  role?: InstanceRole | undefined;
+  message: string;
+  latencyMs?: number | undefined;
+  failoverToInstanceId?: string | undefined;
 }
 
 export interface InstanceRuntimeState {
@@ -167,6 +200,7 @@ export interface PoolStatusReport {
   activeCount: number;
   totalCount: number;
   allOffline: boolean;
+  recentLogs: FailoverLogEntry[];
 }
 
 export const REMOTE_FALLBACK_DIRECTIVE =

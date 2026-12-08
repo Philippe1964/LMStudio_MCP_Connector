@@ -37,6 +37,7 @@ Core Options:
   --fallback-chat-model <name>   Alias for --model
   --fallback-embed-model <name>  Fallback embedding model (default: text-embedding-nomic-embed-text-v1.5)
   --timeout, -t <ms>             HTTP Request timeout in ms (default: 60000 or $LMSTUDIO_TIMEOUT_MS)
+  --persist-file <path>          Path to JSON file storing persisted instances (default: ~/.lmstudio-mcp-connector/instances.json)
   --check-health                 Perform a quick one-off health check and exit
   --version, -v                  Display version number
   --help, -h                     Show this help message
@@ -50,6 +51,7 @@ Environment Variables:
   LMSTUDIO_FALLBACK_CHAT_MODEL   Alias for LMSTUDIO_CHAT_MODEL
   LMSTUDIO_FALLBACK_EMBED_MODEL  Default embedding model if auto-detection fails
   LMSTUDIO_TIMEOUT_MS            Request timeout in milliseconds (default: 60000)
+  LMSTUDIO_PERSIST_FILE          Path to JSON file storing persisted instances
 
 Examples:
   # Start standard MCP stdio server with multi-instance support:

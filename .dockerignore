@@ -1,0 +1,12 @@
+# [AI-GENERATED FILE]
+# This file was generated with the assistance of AI
+# (Google Antigravity / Gemini 3.8 Flash & LM Studio local).
+
+node_modules
+dist
+.git
+.env
+.agents
+.vscode
+wiki
+*.log

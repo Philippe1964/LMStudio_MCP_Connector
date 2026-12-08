@@ -1,0 +1,39 @@
+# [AI-GENERATED FILE]
+# This file was generated with the assistance of AI
+# (Google Antigravity / Gemini 3.8 Flash & LM Studio local).
+#
+# Docker Compose configuration for LM Studio MCP Connector Daemon
+
+services:
+  lmstudio-connector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lmstudio-mcp-connector
+    ports:
+      - "${LMSTUDIO_HOST_PORT:-9123}:9123"
+    volumes:
+      - lmstudio_connector_data:/data
+    environment:
+      LMSTUDIO_DAEMON: "true"
+      LMSTUDIO_DAEMON_PORT: "9123"
+      LMSTUDIO_PERSIST_FILE: "/data/instances.json"
+      LMSTUDIO_INSTANCES: "${LMSTUDIO_INSTANCES:-}"
+    restart: unless-stopped
+
+  mcp-load-tester:
+    build:
+      context: ./load-tester
+      dockerfile: Dockerfile
+    container_name: lmstudio-mcp-load-tester
+    ports:
+      - "${LOAD_TESTER_HOST_PORT:-9125}:9125"
+    environment:
+      LOAD_TESTER_PORT: "9125"
+      TARGET_CONNECTOR_URL: "${TARGET_CONNECTOR_URL:-http://lmstudio-connector:9123}"
+    depends_on:
+      - lmstudio-connector
+    restart: unless-stopped
+
+volumes:
+  lmstudio_connector_data:
