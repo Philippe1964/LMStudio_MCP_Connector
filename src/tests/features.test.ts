@@ -238,6 +238,7 @@ test("LmStudioClient detects context max tokens from LM Studio (/api/v0/models) 
     const lmHealth = await lmClient.checkHealth();
     assert.equal(lmHealth.status, "ONLINE");
     assert.equal(lmHealth.contextMaxTokens, 32768);
+    assert.equal(lmHealth.modelMaxContextTokens, 131072);
 
     const ollamaClient = new LmStudioClient(
       parseCliAndEnvConfig(["--url", `http://127.0.0.1:${ollamaPort}`, "--persist-file", file])

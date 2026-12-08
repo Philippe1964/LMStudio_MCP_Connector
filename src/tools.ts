@@ -320,10 +320,15 @@ export async function executeTool(
             inst.metrics.contextMaxTokens !== undefined
               ? String(inst.metrics.contextMaxTokens)
               : "unknown";
+          const modelMaxNote =
+            inst.metrics.modelMaxContextTokens !== undefined &&
+            inst.metrics.modelMaxContextTokens !== inst.metrics.contextMaxTokens
+              ? ` (model max: ${inst.metrics.modelMaxContextTokens})`
+              : "";
           lines.push(`• [${inst.config.id}] ${inst.config.url}${persistLabel}`);
           lines.push(`  Status: ${inst.health} | Latency: ${inst.metrics.latencyMs}ms`);
           lines.push(`  Roles: ${inst.config.roles.join(", ")}`);
-          lines.push(`  Context: ${ctxUsed} / ${ctxMax} tokens`);
+          lines.push(`  Context: ${ctxUsed} / ${ctxMax} tokens${modelMaxNote}`);
           lines.push(
             `  Requests: ${inst.metrics.totalRequests} OK / ${inst.metrics.failedRequests} errors`
           );

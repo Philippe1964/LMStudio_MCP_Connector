@@ -136,6 +136,7 @@ export interface HealthCheckResult {
   activeModelsCount: number;
   modelNames: string[];
   contextMaxTokens?: number | undefined;
+  modelMaxContextTokens?: number | undefined;
   error?: string | undefined;
 }
 
@@ -161,6 +162,7 @@ export interface InstanceMetrics {
   loadedModels: string[];
   contextUsedTokens?: number | undefined;
   contextMaxTokens?: number | undefined;
+  modelMaxContextTokens?: number | undefined;
   lastError?: string | undefined;
   lastErrorAt?: number | undefined;
 }

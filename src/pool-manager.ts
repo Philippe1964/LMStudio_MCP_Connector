@@ -430,10 +430,13 @@ export class PoolManager extends EventEmitter {
         instance.health = "ONLINE";
         instance.consecutiveFailures = 0;
         instance.metrics.loadedModels = health.modelNames;
-        if (health.contextMaxTokens !== undefined) {
-          instance.metrics.contextMaxTokens = health.contextMaxTokens;
-        } else if (instance.config.maxContextTokens !== undefined) {
+        if (instance.config.maxContextTokens !== undefined) {
           instance.metrics.contextMaxTokens = instance.config.maxContextTokens;
+        } else if (health.contextMaxTokens !== undefined) {
+          instance.metrics.contextMaxTokens = health.contextMaxTokens;
+        }
+        if (health.modelMaxContextTokens !== undefined) {
+          instance.metrics.modelMaxContextTokens = health.modelMaxContextTokens;
         }
         instance.metrics.lastError = undefined;
         instance.metrics.lastErrorAt = undefined;

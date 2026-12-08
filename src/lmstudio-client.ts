@@ -145,21 +145,27 @@ export class LmStudioClient {
   }
 
   /**
-   * Attempts to detect the active or maximum context window size (in tokens)
-   * across LM Studio (/api/v0/models), Ollama (/api/ps, /api/show), and OpenAI /v1/models metadata.
+   * Attempts to detect both the active loaded context window (in VRAM) and the model's
+   * architecture maximum context window across LM Studio (/api/v0/models), Ollama (/api/ps & /api/show),
+   * and OpenAI /v1/models metadata.
    */
-  public async detectContextMaxTokens(
-    modelsData?: LmStudioModelsResponse
-  ): Promise<number | undefined> {
+  public async detectContextInfo(modelsData?: LmStudioModelsResponse): Promise<{
+    contextMaxTokens?: number | undefined;
+    modelMaxContextTokens?: number | undefined;
+  }> {
     const models = modelsData?.data || [];
     const primaryModelId =
       models.find((m) => m.id && !m.id.toLowerCase().includes("embed"))?.id || models[0]?.id;
+
+    let activeCtx: number | undefined;
+    let modelMaxCtx: number | undefined;
 
     // 1. Check OpenAI /v1/models metadata if directly exposed
     for (const m of models) {
       const candidate = m.context_length ?? m.max_context_length;
       if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
-        return Math.floor(candidate);
+        modelMaxCtx = Math.floor(candidate);
+        break;
       }
     }
 
@@ -180,13 +186,27 @@ export class LmStudioClient {
         lmStudioNative.data.find((m) => m.id === primaryModelId) ||
         lmStudioNative.data[0];
 
-      const ctx = loaded?.loaded_context_length ?? loaded?.max_context_length;
-      if (typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0) {
-        return Math.floor(ctx);
+      if (
+        typeof loaded?.loaded_context_length === "number" &&
+        Number.isFinite(loaded.loaded_context_length) &&
+        loaded.loaded_context_length > 0
+      ) {
+        activeCtx = Math.floor(loaded.loaded_context_length);
       }
+      if (
+        typeof loaded?.max_context_length === "number" &&
+        Number.isFinite(loaded.max_context_length) &&
+        loaded.max_context_length > 0
+      ) {
+        modelMaxCtx = Math.floor(loaded.max_context_length);
+      }
+      return {
+        contextMaxTokens: activeCtx ?? modelMaxCtx,
+        modelMaxContextTokens: modelMaxCtx,
+      };
     }
 
-    // 3. Try Ollama running processes API (/api/ps)
+    // 3. Try Ollama running processes API (/api/ps) for active VRAM context
     const ollamaPs = await this.probeJson<{
       models?: Array<{
         name?: string;
@@ -204,11 +224,11 @@ export class LmStudioClient {
         Number.isFinite(active.context_length) &&
         active.context_length > 0
       ) {
-        return Math.floor(active.context_length);
+        activeCtx = Math.floor(active.context_length);
       }
     }
 
-    // 4. Fallback to Ollama model info API (POST /api/show)
+    // 4. Query Ollama model info API (POST /api/show) for model max context & num_ctx
     if (primaryModelId) {
       const ollamaShow = await this.probeJson<{
         parameters?: string;
@@ -216,11 +236,11 @@ export class LmStudioClient {
       }>("/api/show", "POST", { name: primaryModelId });
 
       if (ollamaShow) {
-        if (typeof ollamaShow.parameters === "string") {
+        if (activeCtx === undefined && typeof ollamaShow.parameters === "string") {
           const match = ollamaShow.parameters.match(/\bnum_ctx\s+(\d+)/i);
           if (match && match[1]) {
             const parsed = parseInt(match[1], 10);
-            if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+            if (!Number.isNaN(parsed) && parsed > 0) activeCtx = parsed;
           }
         }
         if (ollamaShow.model_info && typeof ollamaShow.model_info === "object") {
@@ -231,14 +251,25 @@ export class LmStudioClient {
               Number.isFinite(value) &&
               value > 0
             ) {
-              return Math.floor(value);
+              modelMaxCtx = Math.floor(value);
+              break;
             }
           }
         }
       }
     }
 
-    return undefined;
+    return {
+      contextMaxTokens: activeCtx ?? modelMaxCtx,
+      modelMaxContextTokens: modelMaxCtx,
+    };
+  }
+
+  public async detectContextMaxTokens(
+    modelsData?: LmStudioModelsResponse
+  ): Promise<number | undefined> {
+    const info = await this.detectContextInfo(modelsData);
+    return info.contextMaxTokens;
   }
 
   public async checkHealth(): Promise<HealthCheckResult> {
@@ -247,14 +278,15 @@ export class LmStudioClient {
       const modelsData = await this.listModels();
       const latencyMs = Date.now() - startTime;
       const models = modelsData.data || [];
-      const contextMaxTokens = await this.detectContextMaxTokens(modelsData);
+      const ctxInfo = await this.detectContextInfo(modelsData);
       return {
         status: "ONLINE",
         endpoint: this.baseUrl,
         latencyMs,
         activeModelsCount: models.length,
         modelNames: models.map((m) => m.id),
-        contextMaxTokens,
+        contextMaxTokens: ctxInfo.contextMaxTokens,
+        modelMaxContextTokens: ctxInfo.modelMaxContextTokens,
       };
     } catch (err: unknown) {
       const latencyMs = Date.now() - startTime;

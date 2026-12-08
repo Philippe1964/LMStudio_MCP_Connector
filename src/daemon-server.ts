@@ -497,10 +497,14 @@ export class DaemonServer {
 
         const ctxUsed = typeof inst.metrics.contextUsedTokens === "number" ? inst.metrics.contextUsedTokens : 0;
         const ctxMax = typeof inst.metrics.contextMaxTokens === "number" ? inst.metrics.contextMaxTokens : null;
+        const modelMax = typeof inst.metrics.modelMaxContextTokens === "number" ? inst.metrics.modelMaxContextTokens : null;
         const ctxPct = ctxMax && ctxMax > 0 ? Math.min(100, (ctxUsed / ctxMax) * 100) : 0;
         const ctxFillClass = ctxPct >= 90 ? "danger" : ctxPct >= 70 ? "warn" : "";
+        const modelMaxSuffix = modelMax && ctxMax && modelMax !== ctxMax
+          ? ' <span style="color:var(--text-muted);font-weight:400;">(max ' + formatNumber(modelMax) + ')</span>'
+          : '';
         const ctxLabel = ctxMax
-          ? formatNumber(ctxUsed) + " / " + formatNumber(ctxMax) + " (" + ctxPct.toFixed(1) + "%)"
+          ? formatNumber(ctxUsed) + " / " + formatNumber(ctxMax) + " (" + ctxPct.toFixed(1) + "%)" + modelMaxSuffix
           : formatNumber(ctxUsed) + " / —";
 
         const persistedBadge = inst.config.persisted
