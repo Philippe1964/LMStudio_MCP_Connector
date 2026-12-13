@@ -16,13 +16,15 @@ A standalone, modern, ultra-resilient **Model Context Protocol (MCP)** server an
 
 ## 🌟 What's New in Version 2.0.0
 
-- 🔀 **Multi-Instance Architecture & Load Balancing**: Configure multiple LM Studio machines (local, LAN, dedicated GPU servers). Requests are automatically routed using the **Least-Connections** algorithm.
-- 🛡️ **Automatic Failover & Circuit Breaker**: If an instance times out, experiences connection errors, or shuts down, the connector seamlessly fails over to the next eligible instance.
+- 🔀 **Multi-Instance Work-Stealing Queue & Load Balancing**: Configure multiple LM Studio / OpenAI-compatible machines with per-instance `maxConcurrency` (default `1`) and optional `equivalenceGroup`. Overflow requests wait in a centralized pool FIFO queue so any idle equivalent instance immediately steals the next task, ranked by load ratio, real inference EMA latency, priority, and LRU fairness.
+- 🛡️ **Automatic Failover, Exponential Cooldown & Progressive `HALF_OPEN` Recovery**: On failure or timeout, instances enter exponential backoff cooldown (`15s → 30s → 60s → 120s`) before progressive `HALF_OPEN` recovery (`maxConcurrency = 1` + pacing). Background `/v1/models` health pings update `pingLatencyMs` without resetting active cooldowns or overwriting real inference EMA latency.
 - ⚡ **Antigravity Remote Fallback Directive**: If **all** local instances become unavailable, the connector returns a structured diagnostic (`REMOTE FALLBACK REQUIRED`) instructing the calling agent to complete the task using its native remote LLMs without failing the execution.
 - 🖥️ **HTTP Daemon & Embedded Real-Time Web GUI**: Run with `--daemon` to host a web dashboard (`http://127.0.0.1:9123/`) for live monitoring (latency, in-flight requests, loaded models) and hot-reloading instance configurations without restarting.
 - 🌉 **Transparent Stdio Bridge**: Standard Stdio clients automatically detect if the daemon is running and transparently forward requests to it, surfacing live metrics in the Web GUI without changing client configs.
-- 🏷️ **Role-Based Routing**: Assign specialized roles (`chat`, `embeddings`, `all`) to instances (e.g. reserve fast embeddings to a specific machine without stalling heavy code completions).
+- 🏷️ **Role & Equivalence-Group Routing**: Assign specialized roles (`chat`, `embeddings`, `all`) and optional `equivalenceGroup` labels to instances so equivalent models share failover and queue capacity.
 - ⚡ **Zero Runtime Dependencies**: Built 100% on native Node.js APIs (`fetch`, `readline`, `node:http`, `node:events`, `AbortController`).
+
+> 📖 **User Manuals & Operational Guides**: For step-by-step usage, CLI/Docker deployment, load-balancing tuning, and troubleshooting runbooks, see the **[Project Wiki](https://github.com/Philippe1964/LMStudio_MCP_Connector/wiki)**.
 
 ---
 
@@ -50,9 +52,9 @@ In your MCP client configuration file (`mcp_config.json`, `claude_desktop_config
     "lmstudio": {
       "command": "node",
       "args": [
-        "E:/SourceCode/LMStudio_MCP_Connector/dist/index.js",
+        "/path/to/LMStudio_MCP_Connector/dist/index.js",
         "--instances",
-        "http://127.0.0.1:1234,http://192.168.1.50:1234"
+        "http://127.0.0.1:1234,http://192.0.2.10:1234"
       ]
     }
   }
@@ -62,7 +64,7 @@ In your MCP client configuration file (`mcp_config.json`, `claude_desktop_config
 ### 2. Persistent HTTP Daemon & Web Dashboard
 Run the connector as a background daemon:
 ```bash
-node dist/index.js --daemon --port 9123 --instances "http://127.0.0.1:1234,http://192.168.1.50:1234"
+node dist/index.js --daemon --port 9123 --instances "http://127.0.0.1:1234,http://192.0.2.10:1234"
 ```
 - **Web Dashboard**: Open `http://127.0.0.1:9123/` in your browser.
 - **MCP HTTP / RPC Endpoint**: `POST http://127.0.0.1:9123/mcp`
@@ -79,6 +81,7 @@ Options:
   --daemon-url <url>             Explicit daemon URL for Stdio proxy (default: auto-detected 9123)
   --no-proxy, --standalone       Disable daemon proxy bridge and force local standalone execution
   --instances <urls/json>        Multi-instance list (comma-separated URLs or JSON array)
+  --max-concurrency <n>          Default max concurrent requests per instance (default: 1)
   --url, -u <url>                Primary LM Studio API URL (default: http://127.0.0.1:1234)
   --model, -m <name>             Model to use or fallback chat model (default: auto-detected)
   --fallback-chat-model <name>   Alias for --model
@@ -92,9 +95,9 @@ Options:
 ### Advanced JSON Configuration for `--instances` or `LMSTUDIO_INSTANCES`
 ```json
 [
-  { "id": "local-gpu", "name": "Desktop RTX 4090", "url": "http://127.0.0.1:1234", "roles": ["chat"], "priority": 2 },
-  { "id": "lan-embed", "name": "Embedding Server", "url": "http://192.168.1.50:1234", "roles": ["embeddings"], "priority": 1 },
-  { "id": "backup-cpu", "name": "Backup Node", "url": "http://192.168.1.60:1234", "roles": ["all"], "priority": 1 }
+  { "id": "local-gpu", "name": "Desktop RTX 4090", "url": "http://127.0.0.1:1234", "roles": ["chat"], "priority": 2, "maxConcurrency": 1, "equivalenceGroup": "coding" },
+  { "id": "lan-embed", "name": "Embedding Server", "url": "http://192.0.2.10:1234", "roles": ["embeddings"], "priority": 1, "maxConcurrency": 2 },
+  { "id": "backup-node", "name": "Backup Node", "url": "http://192.0.2.20:1234", "roles": ["all"], "priority": 1, "maxConcurrency": 1, "equivalenceGroup": "coding" }
 ]
 ```
 
@@ -119,7 +122,7 @@ When all local LM Studio instances are offline or unreachable:
 
 The project is governed by an automated Quality Gate enforcing strict TypeScript typing and native tests:
 ```bash
-# Run TypeScript strict checks and all 29 unit & integration tests:
+# Run TypeScript strict checks and all 37 unit & integration tests:
 node scripts/quality_gate_hook.js --cli
 ```
 

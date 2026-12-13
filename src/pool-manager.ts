@@ -4,12 +4,20 @@
  * (Google Antigravity / Gemini 3.8 Flash & LM Studio local).
  * Verified and validated by automated strict Quality Gate (TypeScript strict, test suites).
  *
- * LM Studio Multi-Instance Pool Manager, Load Balancer & Circuit Breaker
+ * LM Studio Multi-Instance Pool Manager, Work-Stealing Queue, Load Balancer & Circuit Breaker
  */
 
 import { EventEmitter } from "node:events";
 import { LmStudioClient } from "./lmstudio-client.js";
-import type { ServerConfig } from "./config.js";
+import {
+  DEFAULT_COOLDOWN_BASE_MS,
+  DEFAULT_COOLDOWN_MAX_MS,
+  DEFAULT_HALF_OPEN_PACING_MS,
+  DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_MAX_QUEUE_SIZE,
+  DEFAULT_QUEUE_TIMEOUT_MS,
+  type ServerConfig,
+} from "./config.js";
 import {
   getDefaultPersistFilePath,
   removePersistedInstance,
@@ -18,7 +26,6 @@ import {
 import type {
   FailoverLogEntry,
   InstanceConfig,
-  InstanceHealth,
   InstanceMetrics,
   InstanceRole,
   InstanceRuntimeState,
@@ -27,6 +34,9 @@ import type {
 import { REMOTE_FALLBACK_DIRECTIVE } from "./types.js";
 
 const MAX_LOG_ENTRIES = 100;
+const EMA_ALPHA = 0.3;
+const LATENCY_TIE_TOLERANCE = 0.2;
+const HALF_OPEN_RECOVERY_SUCCESSES = 2;
 
 export class AllInstancesUnavailableError extends Error {
   public readonly report: PoolStatusReport;
@@ -47,11 +57,36 @@ export interface ManagedInstance extends InstanceRuntimeState {
   client: LmStudioClient;
 }
 
+export interface ExecuteOptions {
+  requestedModel?: string | undefined;
+  equivalenceGroup?: string | undefined;
+  queueTimeoutMs?: number | undefined;
+}
+
+interface QueuedWaiter {
+  role: InstanceRole;
+  attemptedIds: ReadonlySet<string>;
+  options?: ExecuteOptions | undefined;
+  resolve: (instance: ManagedInstance | null) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+  enqueuedAt: number;
+}
+
 export class PoolManager extends EventEmitter {
   private readonly config: ServerConfig;
   private readonly persistFilePath: string;
+  private readonly defaultMaxConcurrency: number;
+  private readonly cooldownBaseMs: number;
+  private readonly cooldownMaxMs: number;
+  private readonly queueTimeoutMs: number;
+  private readonly maxQueueSize: number;
+  private readonly halfOpenPacingMs: number;
+
   private readonly instances = new Map<string, ManagedInstance>();
   private readonly logs: FailoverLogEntry[] = [];
+  private readonly waitQueue: QueuedWaiter[] = [];
+  private readonly instanceTimers = new Map<string, NodeJS.Timeout>();
   private logSeq = 0;
   private healthIntervalTimer: NodeJS.Timeout | null = null;
   private isDestroyed = false;
@@ -60,10 +95,29 @@ export class PoolManager extends EventEmitter {
     super();
     this.config = config;
     this.persistFilePath = config.persistFilePath ?? getDefaultPersistFilePath();
+    this.defaultMaxConcurrency = Math.max(
+      1,
+      Math.floor(config.defaultMaxConcurrency ?? DEFAULT_MAX_CONCURRENCY)
+    );
+    this.cooldownBaseMs = Math.max(0, Math.floor(config.cooldownBaseMs ?? DEFAULT_COOLDOWN_BASE_MS));
+    this.cooldownMaxMs = Math.max(
+      this.cooldownBaseMs,
+      Math.floor(config.cooldownMaxMs ?? DEFAULT_COOLDOWN_MAX_MS)
+    );
+    this.queueTimeoutMs = Math.max(1, Math.floor(config.queueTimeoutMs ?? DEFAULT_QUEUE_TIMEOUT_MS));
+    this.maxQueueSize = Math.max(1, Math.floor(config.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE));
+    this.halfOpenPacingMs = Math.max(
+      0,
+      Math.floor(config.halfOpenPacingMs ?? DEFAULT_HALF_OPEN_PACING_MS)
+    );
 
     for (const instConfig of config.instances) {
       this.registerInstance(instConfig);
     }
+  }
+
+  public getQueuedCount(): number {
+    return this.waitQueue.length;
   }
 
   public getLogs(limit = 50): FailoverLogEntry[] {
@@ -98,6 +152,75 @@ export class PoolManager extends EventEmitter {
     this.emitChange();
   }
 
+  private getConfiguredMaxConcurrency(instConfig: InstanceConfig): number {
+    if (
+      typeof instConfig.maxConcurrency === "number" &&
+      Number.isFinite(instConfig.maxConcurrency) &&
+      instConfig.maxConcurrency >= 1
+    ) {
+      return Math.floor(instConfig.maxConcurrency);
+    }
+    return this.defaultMaxConcurrency;
+  }
+
+  public getEffectiveMaxConcurrency(inst: ManagedInstance): number {
+    if (inst.health === "HALF_OPEN" || inst.health === "DEGRADED") {
+      return 1;
+    }
+    return this.getConfiguredMaxConcurrency(inst.config);
+  }
+
+  public isInCooldown(inst: ManagedInstance, now = Date.now()): boolean {
+    const until = inst.metrics.cooldownUntil;
+    return until !== undefined && now < until;
+  }
+
+  public isInPacingDelay(inst: ManagedInstance, now = Date.now()): boolean {
+    if (inst.health !== "HALF_OPEN" && inst.health !== "DEGRADED") return false;
+    if (this.halfOpenPacingMs <= 0) return false;
+    const last = inst.metrics.lastDispatchedAt;
+    return last !== undefined && now < last + this.halfOpenPacingMs;
+  }
+
+  private clearInstanceTimer(id: string): void {
+    const existing = this.instanceTimers.get(id);
+    if (existing) {
+      clearTimeout(existing);
+      this.instanceTimers.delete(id);
+    }
+  }
+
+  private scheduleInstanceWakeup(inst: ManagedInstance, delayMs: number, transitionHalfOpen: boolean): void {
+    if (this.isDestroyed) return;
+    const id = inst.config.id;
+    this.clearInstanceTimer(id);
+
+    const safeDelay = Math.max(1, Math.ceil(delayMs));
+    const timer = setTimeout(() => {
+      this.instanceTimers.delete(id);
+      if (this.isDestroyed) return;
+      const current = this.instances.get(id);
+      if (!current) return;
+
+      const now = Date.now();
+      if (transitionHalfOpen && !this.isInCooldown(current, now)) {
+        current.metrics.cooldownUntil = undefined;
+        if (current.health === "OFFLINE" || current.health === "DEGRADED") {
+          current.health = "HALF_OPEN";
+          current.metrics.consecutiveSuccesses = 0;
+        }
+      }
+
+      this.drainQueue();
+      this.emitChange();
+    }, safeDelay);
+
+    if (timer.unref) {
+      timer.unref();
+    }
+    this.instanceTimers.set(id, timer);
+  }
+
   private registerInstance(instConfig: InstanceConfig): ManagedInstance {
     const client = new LmStudioClient({
       baseUrl: instConfig.url,
@@ -113,10 +236,13 @@ export class PoolManager extends EventEmitter {
       maxConsecutiveFailures: this.config.maxConsecutiveFailures,
     });
 
+    const configuredMax = this.getConfiguredMaxConcurrency(instConfig);
+
     const metrics: InstanceMetrics = {
       totalRequests: 0,
       failedRequests: 0,
       inFlightRequests: 0,
+      maxConcurrency: configuredMax,
       latencyMs: 0,
       loadedModels: [],
       contextMaxTokens: instConfig.maxContextTokens,
@@ -143,11 +269,20 @@ export class PoolManager extends EventEmitter {
       ...instConfig,
       url: instConfig.url.replace(/\/+$/, ""),
       persisted: shouldPersist === true ? true : undefined,
+      maxConcurrency:
+        typeof instConfig.maxConcurrency === "number" && instConfig.maxConcurrency >= 1
+          ? Math.floor(instConfig.maxConcurrency)
+          : undefined,
+      equivalenceGroup:
+        typeof instConfig.equivalenceGroup === "string" && instConfig.equivalenceGroup.trim().length > 0
+          ? instConfig.equivalenceGroup.trim()
+          : undefined,
     };
 
     const existing = this.instances.get(normalizedConfig.id);
     if (existing) {
       existing.config = normalizedConfig;
+      existing.metrics.maxConcurrency = this.getConfiguredMaxConcurrency(normalizedConfig);
       if (normalizedConfig.maxContextTokens !== undefined) {
         existing.metrics.contextMaxTokens = normalizedConfig.maxContextTokens;
       }
@@ -171,8 +306,12 @@ export class PoolManager extends EventEmitter {
         });
         existing.health = "UNKNOWN";
         existing.consecutiveFailures = 0;
+        existing.metrics.cooldownUntil = undefined;
+        existing.metrics.consecutiveSuccesses = 0;
+        existing.metrics.inferenceLatencyMs = undefined;
         existing.metrics.contextUsedTokens = undefined;
         existing.metrics.contextMaxTokens = normalizedConfig.maxContextTokens;
+        this.clearInstanceTimer(normalizedConfig.id);
       }
     } else {
       this.registerInstance(normalizedConfig);
@@ -184,16 +323,19 @@ export class PoolManager extends EventEmitter {
       removePersistedInstance(normalizedConfig.id, this.persistFilePath);
     }
 
+    this.drainQueue();
     this.emitChange();
   }
 
   public removeInstance(id: string): boolean {
     const existing = this.instances.get(id);
+    this.clearInstanceTimer(id);
     const deleted = this.instances.delete(id);
     if (deleted) {
       if (existing?.config.persisted) {
         removePersistedInstance(id, this.persistFilePath);
       }
+      this.drainQueue();
       this.emitChange();
     }
     return deleted;
@@ -214,13 +356,18 @@ export class PoolManager extends EventEmitter {
       return {
         config: safeConfig,
         health: inst.health,
-        metrics: { ...inst.metrics },
+        metrics: {
+          ...inst.metrics,
+          maxConcurrency: this.getEffectiveMaxConcurrency(inst),
+        },
         consecutiveFailures: inst.consecutiveFailures,
         activeModelNames: inst.metrics.loadedModels,
       };
     });
 
-    const activeCount = instances.filter((i) => i.health === "ONLINE").length;
+    const activeCount = instances.filter(
+      (i) => i.health === "ONLINE" || i.health === "HALF_OPEN"
+    ).length;
     const totalCount = instances.length;
     const allOffline = totalCount > 0 && activeCount === 0;
 
@@ -228,36 +375,53 @@ export class PoolManager extends EventEmitter {
       instances: reportList,
       activeCount,
       totalCount,
+      queuedRequests: this.waitQueue.length,
       allOffline,
       recentLogs: this.getLogs(50),
     };
   }
 
-  /**
-   * Selects candidate instances sorted by Least-Connections & Priority for a role
-   */
-  public selectCandidates(role: InstanceRole): ManagedInstance[] {
-    const matching = Array.from(this.instances.values()).filter((inst) => {
-      const roles = inst.config.roles;
-      return roles.includes("all") || roles.includes(role);
-    });
+  private availabilityTier(inst: ManagedInstance, now: number): number {
+    if (this.isInCooldown(inst, now)) {
+      return 1;
+    }
+    if (inst.health === "ONLINE") return 4;
+    if (inst.health === "UNKNOWN") return 3;
+    if (inst.health === "HALF_OPEN" || inst.health === "DEGRADED") return 2;
+    return 0; // OFFLINE
+  }
 
-    if (matching.length === 0) return [];
+  private rankCandidates(pool: readonly ManagedInstance[], now: number): ManagedInstance[] {
+    return [...pool].sort((a, b) => {
+      const tierA = this.availabilityTier(a, now);
+      const tierB = this.availabilityTier(b, now);
+      if (tierA !== tierB) return tierB - tierA;
 
-    // Prioritize ONLINE > UNKNOWN / DEGRADED > OFFLINE
-    return matching.sort((a, b) => {
-      const score = (status: InstanceHealth): number => {
-        if (status === "ONLINE") return 3;
-        if (status === "DEGRADED" || status === "UNKNOWN") return 2;
-        return 1; // OFFLINE
-      };
+      // For instances in cooldown, earliest expiry comes first
+      if (tierA === 1) {
+        const coolA = a.metrics.cooldownUntil ?? Number.POSITIVE_INFINITY;
+        const coolB = b.metrics.cooldownUntil ?? Number.POSITIVE_INFINITY;
+        if (coolA !== coolB) return coolA - coolB;
+      }
 
-      const diff = score(b.health) - score(a.health);
-      if (diff !== 0) return diff;
+      // Load ratio (inFlight / effectiveMaxConcurrency) — idle instances always beat busy ones
+      const ratioA = a.metrics.inFlightRequests / this.getEffectiveMaxConcurrency(a);
+      const ratioB = b.metrics.inFlightRequests / this.getEffectiveMaxConcurrency(b);
+      if (ratioA !== ratioB) return ratioA - ratioB;
 
-      // Least-connections
-      if (a.metrics.inFlightRequests !== b.metrics.inFlightRequests) {
-        return a.metrics.inFlightRequests - b.metrics.inFlightRequests;
+      // Prefer non-paced instances over paced instances
+      const pacedA = this.isInPacingDelay(a, now) ? 1 : 0;
+      const pacedB = this.isInPacingDelay(b, now) ? 1 : 0;
+      if (pacedA !== pacedB) return pacedA - pacedB;
+
+      // Real inference latency EMA (only breaks ties when difference exceeds 20% tolerance band)
+      const latA = a.metrics.inferenceLatencyMs;
+      const latB = b.metrics.inferenceLatencyMs;
+      if (latA !== undefined && latB !== undefined) {
+        const maxLat = Math.max(latA, latB);
+        if (maxLat > 0 && Math.abs(latA - latB) / maxLat > LATENCY_TIE_TOLERANCE) {
+          return latA - latB;
+        }
       }
 
       // Priority (higher number = higher priority)
@@ -265,80 +429,350 @@ export class PoolManager extends EventEmitter {
       const prioB = b.config.priority ?? 1;
       if (prioA !== prioB) return prioB - prioA;
 
-      // Lower latency
+      // Least-recently-dispatched for fair round-robin among equivalent ties
+      const lastA = a.metrics.lastDispatchedAt ?? 0;
+      const lastB = b.metrics.lastDispatchedAt ?? 0;
+      if (lastA !== lastB) return lastA - lastB;
+
       return a.metrics.latencyMs - b.metrics.latencyMs;
     });
   }
 
   /**
-   * Executes an operation with automatic failover across available instances.
+   * Selects candidate instances filtered by role, equivalence group, and optional model,
+   * sorted by availability tier, load ratio, real inference EMA latency, priority, and LRU fairness.
    */
-  public async executeWithFailover<T>(
-    role: InstanceRole,
-    operation: (client: LmStudioClient, instance: ManagedInstance) => Promise<T>
-  ): Promise<T> {
-    const candidates = this.selectCandidates(role);
+  public selectCandidates(role: InstanceRole, options?: ExecuteOptions): ManagedInstance[] {
+    const now = Date.now();
+    const groupFilter = options?.equivalenceGroup?.trim() || undefined;
+    const requestedModel = options?.requestedModel?.trim() || undefined;
 
-    // If no candidate exists or all are strictly OFFLINE
-    const hasViableCandidate = candidates.some((c) => c.health !== "OFFLINE");
-    if (!hasViableCandidate && candidates.length > 0) {
-      // Before completely giving up, trigger a fast health re-probe on the first candidate
-      const candidate = candidates[0];
-      if (candidate) {
-        const health = await candidate.client.checkHealth();
-        if (health.status === "ONLINE") {
-          candidate.health = "ONLINE";
-          candidate.consecutiveFailures = 0;
-          candidate.metrics.loadedModels = health.modelNames;
-          candidate.metrics.latencyMs = health.latencyMs;
+    const matching = Array.from(this.instances.values()).filter((inst) => {
+      const roles = inst.config.roles;
+      const roleMatch = roles.includes("all") || roles.includes(role);
+      if (!roleMatch) return false;
+      if (groupFilter !== undefined && inst.config.equivalenceGroup !== groupFilter) {
+        return false;
+      }
+      return true;
+    });
+
+    if (matching.length === 0) return [];
+
+    if (!requestedModel) {
+      return this.rankCandidates(matching, now);
+    }
+
+    // Prefer instances carrying the requested model AND any instance sharing their equivalenceGroup
+    const preferredIds = new Set<string>();
+    for (const inst of matching) {
+      if (inst.metrics.loadedModels.includes(requestedModel)) {
+        preferredIds.add(inst.config.id);
+        const eqGroup = inst.config.equivalenceGroup;
+        if (eqGroup !== undefined) {
+          for (const peer of matching) {
+            if (peer.config.equivalenceGroup === eqGroup) {
+              preferredIds.add(peer.config.id);
+            }
+          }
         }
       }
     }
 
-    const availableCandidates = this.selectCandidates(role).filter((c) => c.health !== "OFFLINE");
-    const executionQueue = availableCandidates.length > 0 ? availableCandidates : candidates;
+    if (preferredIds.size === 0 || preferredIds.size === matching.length) {
+      return this.rankCandidates(matching, now);
+    }
 
-    if (executionQueue.length === 0) {
+    const preferred = matching.filter((i) => preferredIds.has(i.config.id));
+    const fallback = matching.filter((i) => !preferredIds.has(i.config.id));
+    return [...this.rankCandidates(preferred, now), ...this.rankCandidates(fallback, now)];
+  }
+
+  private tryPickReadyCandidate(
+    role: InstanceRole,
+    attemptedIds: ReadonlySet<string>,
+    options: ExecuteOptions | undefined,
+    now: number
+  ): {
+    ready: ManagedInstance | null;
+    hasWaitable: boolean;
+    earliestPacingMs: number | null;
+    fallbackUnattempted: ManagedInstance | null;
+  } {
+    const allUnattempted = this.selectCandidates(role, options).filter(
+      (c) => !attemptedIds.has(c.config.id)
+    );
+
+    if (allUnattempted.length === 0) {
+      return {
+        ready: null,
+        hasWaitable: false,
+        earliestPacingMs: null,
+        fallbackUnattempted: null,
+      };
+    }
+
+    let hasWaitable = false;
+    let earliestPacingMs: number | null = null;
+
+    for (const candidate of allUnattempted) {
+      const inCooldown = this.isInCooldown(candidate, now);
+      if (candidate.health === "OFFLINE" || inCooldown) {
+        continue;
+      }
+
+      const maxConc = this.getEffectiveMaxConcurrency(candidate);
+      if (candidate.metrics.inFlightRequests >= maxConc) {
+        hasWaitable = true;
+        continue;
+      }
+
+      if (this.isInPacingDelay(candidate, now)) {
+        hasWaitable = true;
+        const last = candidate.metrics.lastDispatchedAt ?? now;
+        const remaining = last + this.halfOpenPacingMs - now;
+        if (remaining > 0 && (earliestPacingMs === null || remaining < earliestPacingMs)) {
+          earliestPacingMs = remaining;
+        }
+        continue;
+      }
+
+      return {
+        ready: candidate,
+        hasWaitable: false,
+        earliestPacingMs: null,
+        fallbackUnattempted: null,
+      };
+    }
+
+    return {
+      ready: null,
+      hasWaitable,
+      earliestPacingMs,
+      fallbackUnattempted: allUnattempted[0] ?? null,
+    };
+  }
+
+  private claimSlot(instance: ManagedInstance, now: number): ManagedInstance {
+    instance.metrics.inFlightRequests++;
+    instance.metrics.lastDispatchedAt = now;
+    this.emitChange();
+    return instance;
+  }
+
+  private drainQueue(): void {
+    if (this.isDestroyed || this.waitQueue.length === 0) return;
+
+    const now = Date.now();
+    let i = 0;
+    while (i < this.waitQueue.length) {
+      const waiter = this.waitQueue[i];
+      if (!waiter) break;
+
+      const pick = this.tryPickReadyCandidate(waiter.role, waiter.attemptedIds, waiter.options, now);
+      if (pick.ready) {
+        this.waitQueue.splice(i, 1);
+        clearTimeout(waiter.timer);
+        const claimed = this.claimSlot(pick.ready, now);
+        waiter.resolve(claimed);
+        continue;
+      }
+
+      if (!pick.hasWaitable) {
+        // All remaining candidates became OFFLINE or entered cooldown — release waiter to fail over or fail fast
+        this.waitQueue.splice(i, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve(pick.fallbackUnattempted ? this.claimSlot(pick.fallbackUnattempted, now) : null);
+        continue;
+      }
+
+      if (pick.earliestPacingMs !== null) {
+        // Schedule wakeup for pacing delay
+        const unattempted = this.selectCandidates(waiter.role, waiter.options).filter(
+          (c) => !waiter.attemptedIds.has(c.config.id) && this.isInPacingDelay(c, now)
+        );
+        const paced = unattempted[0];
+        if (paced && !this.instanceTimers.has(paced.config.id)) {
+          this.scheduleInstanceWakeup(paced, pick.earliestPacingMs, false);
+        }
+      }
+
+      i++;
+    }
+  }
+
+  private async acquireSlot(
+    role: InstanceRole,
+    attemptedIds: ReadonlySet<string>,
+    options?: ExecuteOptions
+  ): Promise<ManagedInstance | null> {
+    const now = Date.now();
+    const pick = this.tryPickReadyCandidate(role, attemptedIds, options, now);
+
+    if (pick.ready) {
+      return this.claimSlot(pick.ready, now);
+    }
+
+    // If no healthy/busy/paced candidate can become free soon, do not stall in queue:
+    // return fallbackUnattempted on initial attempt or when all remaining are in cooldown/offline so failover runs immediately.
+    if (!pick.hasWaitable) {
+      if (pick.fallbackUnattempted) {
+        return this.claimSlot(pick.fallbackUnattempted, now);
+      }
+      return null;
+    }
+
+    if (this.waitQueue.length >= this.maxQueueSize) {
+      throw new AllInstancesUnavailableError(
+        this.getPoolReport(),
+        `Pool dispatch queue is full (${this.maxQueueSize} waiting requests) for role '${role}'.`
+      );
+    }
+
+    if (pick.earliestPacingMs !== null) {
+      const paced = this.selectCandidates(role, options).find(
+        (c) => !attemptedIds.has(c.config.id) && this.isInPacingDelay(c, now)
+      );
+      if (paced && !this.instanceTimers.has(paced.config.id)) {
+        this.scheduleInstanceWakeup(paced, pick.earliestPacingMs, false);
+      }
+    }
+
+    const effectiveTimeout = Math.max(1, Math.floor(options?.queueTimeoutMs ?? this.queueTimeoutMs));
+
+    return new Promise<ManagedInstance | null>((resolve, reject) => {
+      const waiter: QueuedWaiter = {
+        role,
+        attemptedIds,
+        options,
+        resolve,
+        reject,
+        enqueuedAt: now,
+        timer: setTimeout(() => {
+          const idx = this.waitQueue.indexOf(waiter);
+          if (idx >= 0) {
+            this.waitQueue.splice(idx, 1);
+          }
+          this.recordLog({
+            level: "error",
+            event: "queue_timeout",
+            instanceId: "pool",
+            url: "pool",
+            role,
+            message: `Request timed out waiting in dispatch queue after ${effectiveTimeout}ms.`,
+          });
+          this.emitChange();
+          reject(
+            new AllInstancesUnavailableError(
+              this.getPoolReport(),
+              `Timed out after ${effectiveTimeout}ms waiting for an available LM Studio instance for role '${role}'.`
+            )
+          );
+        }, effectiveTimeout),
+      };
+
+      if (waiter.timer.unref) {
+        waiter.timer.unref();
+      }
+
+      this.waitQueue.push(waiter);
+      this.emitChange();
+    });
+  }
+
+  /**
+   * Executes an operation using the centralized work-stealing dispatch queue,
+   * per-instance concurrency limits, exponential cooldown throttling, and automatic failover.
+   */
+  public async executeWithFailover<T>(
+    role: InstanceRole,
+    operation: (client: LmStudioClient, instance: ManagedInstance) => Promise<T>,
+    options?: ExecuteOptions
+  ): Promise<T> {
+    const initialCandidates = this.selectCandidates(role, options);
+
+    if (initialCandidates.length === 0) {
       throw new AllInstancesUnavailableError(
         this.getPoolReport(),
         `No LM Studio instance configured for role '${role}'.`
       );
     }
 
+    // If all candidates are strictly OFFLINE and none in active cooldown, run a fast health re-probe on the first one
+    const now = Date.now();
+    const hasViableCandidate = initialCandidates.some(
+      (c) => c.health !== "OFFLINE" && !this.isInCooldown(c, now)
+    );
+    if (!hasViableCandidate && initialCandidates.every((c) => c.health === "OFFLINE" && !this.isInCooldown(c, now))) {
+      const candidate = initialCandidates[0];
+      if (candidate) {
+        const health = await candidate.client.checkHealth();
+        candidate.metrics.pingLatencyMs = health.latencyMs;
+        if (health.status === "ONLINE") {
+          candidate.health = "HALF_OPEN";
+          candidate.metrics.consecutiveSuccesses = 0;
+          candidate.metrics.loadedModels = health.modelNames;
+          if (candidate.metrics.inferenceLatencyMs === undefined) {
+            candidate.metrics.latencyMs = health.latencyMs;
+          }
+        }
+      }
+    }
+
+    const attemptedIds = new Set<string>();
     const errors: Array<{ instanceId: string; url: string; error: string }> = [];
 
-    for (let idx = 0; idx < executionQueue.length; idx++) {
-      const instance = executionQueue[idx];
-      if (!instance) continue;
-      const nextCandidate = executionQueue[idx + 1];
+    while (true) {
+      const instance = await this.acquireSlot(role, attemptedIds, options);
+      if (!instance) {
+        break;
+      }
 
-      instance.metrics.inFlightRequests++;
+      attemptedIds.add(instance.config.id);
       const startTime = Date.now();
       const previousHealth = instance.health;
 
       try {
         const result = await operation(instance.client, instance);
 
-        // Success: record latency, reset failures, set ONLINE
+        // Success: update real inference EMA latency & recovery state
         const latency = Date.now() - startTime;
-        instance.metrics.latencyMs = latency;
+        const prevEma = instance.metrics.inferenceLatencyMs;
+        const nextEma =
+          prevEma === undefined ? latency : EMA_ALPHA * latency + (1 - EMA_ALPHA) * prevEma;
+        instance.metrics.inferenceLatencyMs = Math.round(nextEma);
+        instance.metrics.latencyMs = Math.round(nextEma);
         instance.metrics.totalRequests++;
         instance.consecutiveFailures = 0;
-        instance.health = "ONLINE";
+        instance.metrics.cooldownUntil = undefined;
         instance.metrics.lastError = undefined;
         instance.metrics.lastErrorAt = undefined;
+        this.clearInstanceTimer(instance.config.id);
 
-        if (previousHealth === "OFFLINE" || previousHealth === "DEGRADED") {
-          this.recordLog({
-            level: "info",
-            event: "recovered",
-            instanceId: instance.config.id,
-            instanceName: instance.config.name,
-            url: instance.config.url,
-            role,
-            message: `Instance recovered from ${previousHealth} and completed ${role} request.`,
-            latencyMs: latency,
-          });
+        const nextSuccesses = (instance.metrics.consecutiveSuccesses ?? 0) + 1;
+        instance.metrics.consecutiveSuccesses = nextSuccesses;
+
+        if (previousHealth === "HALF_OPEN" && nextSuccesses < HALF_OPEN_RECOVERY_SUCCESSES) {
+          // Stay in HALF_OPEN (maxConcurrency = 1) until consecutive recovery successes reached
+          instance.health = "HALF_OPEN";
+        } else {
+          instance.health = "ONLINE";
+          if (
+            previousHealth === "OFFLINE" ||
+            previousHealth === "DEGRADED" ||
+            previousHealth === "HALF_OPEN"
+          ) {
+            this.recordLog({
+              level: "info",
+              event: "recovered",
+              instanceId: instance.config.id,
+              instanceName: instance.config.name,
+              url: instance.config.url,
+              role,
+              message: `Instance recovered from ${previousHealth} and completed ${role} request.`,
+              latencyMs: latency,
+            });
+          }
         }
 
         return result;
@@ -347,6 +781,7 @@ export class PoolManager extends EventEmitter {
         const errMsg = err instanceof Error ? err.message : String(err);
         instance.metrics.failedRequests++;
         instance.consecutiveFailures++;
+        instance.metrics.consecutiveSuccesses = 0;
         instance.metrics.lastError = errMsg;
         instance.metrics.lastErrorAt = Date.now();
 
@@ -359,11 +794,24 @@ export class PoolManager extends EventEmitter {
           instance.health = "DEGRADED";
         }
 
+        // Apply exponential cooldown backoff so queue admission is throttled for this instance
+        if (this.cooldownBaseMs > 0) {
+          const exponent = Math.max(0, instance.consecutiveFailures - 1);
+          const cooldownMs = Math.min(this.cooldownMaxMs, this.cooldownBaseMs * Math.pow(2, exponent));
+          instance.metrics.cooldownUntil = Date.now() + cooldownMs;
+          this.scheduleInstanceWakeup(instance, cooldownMs, true);
+        }
+
         errors.push({
           instanceId: instance.config.id,
           url: instance.config.url,
           error: errMsg,
         });
+
+        const remainingCandidates = this.selectCandidates(role, options).filter(
+          (c) => !attemptedIds.has(c.config.id)
+        );
+        const nextCandidate = remainingCandidates[0];
 
         this.recordLog({
           level: nextCandidate ? "warn" : "error",
@@ -395,32 +843,35 @@ export class PoolManager extends EventEmitter {
         );
       } finally {
         instance.metrics.inFlightRequests = Math.max(0, instance.metrics.inFlightRequests - 1);
+        this.drainQueue();
         this.emitChange();
       }
     }
 
-    // If all candidates in queue failed:
+    // If all attempted candidates failed:
     const errorDetails = errors.map((e) => `• ${e.instanceId} (${e.url}): ${e.error}`).join("\n");
-    const lastFailed = executionQueue[executionQueue.length - 1];
+    const lastError = errors[errors.length - 1];
+    const lastInstance = lastError ? this.instances.get(lastError.instanceId) : undefined;
     this.recordLog({
       level: "error",
       event: "all_offline",
-      instanceId: lastFailed?.config.id ?? "pool",
-      instanceName: lastFailed?.config.name,
-      url: lastFailed?.config.url ?? "pool",
+      instanceId: lastInstance?.config.id ?? "pool",
+      instanceName: lastInstance?.config.name,
+      url: lastInstance?.config.url ?? "pool",
       role,
-      message: `All ${executionQueue.length} instance(s) failed for role '${role}'. Remote LLM fallback triggered.`,
+      message: `All ${attemptedIds.size} instance(s) failed for role '${role}'. Remote LLM fallback triggered.`,
     });
     this.emitChange();
 
     throw new AllInstancesUnavailableError(
       this.getPoolReport(),
-      `All ${executionQueue.length} LM Studio instances failed for role '${role}':\n${errorDetails}`
+      `All ${attemptedIds.size} LM Studio instances failed for role '${role}':\n${errorDetails}`
     );
   }
 
   /**
-   * Health-check a single instance and update its state
+   * Health-check a single instance and update its metadata/liveness.
+   * Deliberately does NOT overwrite real inference EMA latency or bypass an active failure cooldown.
    */
   public async checkInstanceHealth(id: string): Promise<void> {
     const instance = this.instances.get(id);
@@ -431,12 +882,16 @@ export class PoolManager extends EventEmitter {
 
     try {
       const health = await instance.client.checkHealth();
-      instance.metrics.lastCheckedAt = Date.now();
-      instance.metrics.latencyMs = health.latencyMs;
+      const now = Date.now();
+      instance.metrics.lastCheckedAt = now;
+      instance.metrics.pingLatencyMs = health.latencyMs;
+
+      // Only use ping latency as fallback when no real inference latency has been measured yet
+      if (instance.metrics.inferenceLatencyMs === undefined) {
+        instance.metrics.latencyMs = health.latencyMs;
+      }
 
       if (health.status === "ONLINE") {
-        instance.health = "ONLINE";
-        instance.consecutiveFailures = 0;
         instance.metrics.loadedModels = health.modelNames;
         if (instance.config.maxContextTokens !== undefined) {
           instance.metrics.contextMaxTokens = instance.config.maxContextTokens;
@@ -446,25 +901,39 @@ export class PoolManager extends EventEmitter {
         if (health.modelMaxContextTokens !== undefined) {
           instance.metrics.modelMaxContextTokens = health.modelMaxContextTokens;
         }
-        instance.metrics.lastError = undefined;
-        instance.metrics.lastErrorAt = undefined;
+
+        // Respect active inference failure cooldown: /v1/models ping must not reset circuit breaker early
+        if (this.isInCooldown(instance, now)) {
+          return;
+        }
 
         if (previousHealth === "OFFLINE" || previousHealth === "DEGRADED") {
+          instance.health = "HALF_OPEN";
+          instance.metrics.consecutiveSuccesses = 0;
           this.recordLog({
             level: "info",
             event: "recovered",
             instanceId: instance.config.id,
             instanceName: instance.config.name,
             url: instance.config.url,
-            message: `Health check recovered (${health.activeModelsCount} model(s) loaded).`,
+            message: `Health check reachable (${health.activeModelsCount} model(s) loaded); entering HALF_OPEN progressive recovery.`,
             latencyMs: health.latencyMs,
           });
+        } else if (previousHealth === "UNKNOWN") {
+          instance.health = "ONLINE";
+          instance.consecutiveFailures = 0;
+          instance.metrics.lastError = undefined;
+          instance.metrics.lastErrorAt = undefined;
         }
+        // If already ONLINE or HALF_OPEN, keep current state (HALF_OPEN requires inference successes to promote)
+
+        this.drainQueue();
       } else {
         const errMsg = health.error || "Health check failed (instance unreachable)";
         instance.consecutiveFailures++;
+        instance.metrics.consecutiveSuccesses = 0;
         instance.metrics.lastError = errMsg;
-        instance.metrics.lastErrorAt = Date.now();
+        instance.metrics.lastErrorAt = now;
         if (instance.consecutiveFailures >= this.config.maxConsecutiveFailures) {
           instance.health = "OFFLINE";
         } else {
@@ -487,6 +956,7 @@ export class PoolManager extends EventEmitter {
       const errMsg = err instanceof Error ? err.message : String(err);
       instance.metrics.lastCheckedAt = Date.now();
       instance.consecutiveFailures++;
+      instance.metrics.consecutiveSuccesses = 0;
       instance.health = "OFFLINE";
       instance.metrics.lastError = errMsg;
       instance.metrics.lastErrorAt = Date.now();
@@ -505,7 +975,7 @@ export class PoolManager extends EventEmitter {
   }
 
   /**
-   * Check all instances sequentially or in parallel
+   * Check all instances in parallel
    */
   public async forceCheckAll(): Promise<PoolStatusReport> {
     const tasks = Array.from(this.instances.keys()).map((id) => this.checkInstanceHealth(id));
@@ -539,6 +1009,20 @@ export class PoolManager extends EventEmitter {
   public destroy(): void {
     this.isDestroyed = true;
     this.stopHealthCheck();
+
+    for (const timer of this.instanceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.instanceTimers.clear();
+
+    while (this.waitQueue.length > 0) {
+      const waiter = this.waitQueue.shift();
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error("PoolManager destroyed while request was queued."));
+      }
+    }
+
     this.instances.clear();
     this.removeAllListeners();
   }
@@ -549,4 +1033,3 @@ export class PoolManager extends EventEmitter {
     }
   }
 }
-

@@ -121,6 +121,16 @@ export class DaemonServer {
     .badge-online { background: rgba(63, 185, 80, 0.15); color: var(--success); border: 1px solid var(--success); }
     .badge-offline { background: rgba(248, 81, 73, 0.15); color: var(--danger); border: 1px solid var(--danger); }
     .badge-degraded { background: rgba(210, 153, 34, 0.15); color: var(--warning); border: 1px solid var(--warning); }
+    .badge-half-open { background: rgba(88, 166, 255, 0.15); color: var(--primary); border: 1px solid var(--primary); }
+    .cooldown-pill {
+      font-size: 0.75rem;
+      color: var(--warning);
+      background: rgba(210, 153, 34, 0.12);
+      border: 1px solid rgba(210, 153, 34, 0.4);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-family: monospace;
+    }
     .badge-persisted { background: rgba(88, 166, 255, 0.12); color: var(--primary); border: 1px solid rgba(88, 166, 255, 0.4); font-size: 0.65rem; padding: 2px 6px; border-radius: 10px; margin-left: 6px; vertical-align: middle; }
     .context-box {
       padding: 8px 10px;
@@ -341,6 +351,10 @@ export class DaemonServer {
         <div class="metric-label">In-Flight Requests</div>
       </div>
       <div class="metric-card">
+        <div class="metric-value" id="queuedCount" style="color: var(--warning)">0</div>
+        <div class="metric-label">Queued Requests</div>
+      </div>
+      <div class="metric-card">
         <div class="metric-value" id="totalRequests">0</div>
         <div class="metric-label">Processed Requests (OK)</div>
       </div>
@@ -394,6 +408,14 @@ export class DaemonServer {
           <div>
             <label>Max Context Tokens (optional)</label>
             <input type="number" id="instMaxContext" min="256" step="256" placeholder="Auto-detected">
+          </div>
+          <div>
+            <label>Max Concurrency (default: 1)</label>
+            <input type="number" id="instMaxConcurrency" min="1" step="1" placeholder="1">
+          </div>
+          <div>
+            <label>Equivalence Group (optional)</label>
+            <input type="text" id="instEqGroup" placeholder="e.g. coding-4b">
           </div>
         </div>
         <label class="checkbox-row" for="instPersist">
@@ -486,6 +508,7 @@ export class DaemonServer {
 
         let badgeClass = "badge-offline";
         if (inst.health === "ONLINE") badgeClass = "badge-online";
+        else if (inst.health === "HALF_OPEN") badgeClass = "badge-half-open";
         else if (inst.health === "DEGRADED") badgeClass = "badge-degraded";
 
         const card = document.createElement("div");
@@ -515,13 +538,30 @@ export class DaemonServer {
           ? '<div class="last-error-box">Last error: ' + escapeHtml(inst.metrics.lastError) + '</div>'
           : '';
 
+        const cooldownRemMs = typeof inst.metrics.cooldownUntil === "number"
+          ? Math.max(0, inst.metrics.cooldownUntil - Date.now())
+          : 0;
+        const cooldownHtml = cooldownRemMs > 0
+          ? '<div class="cooldown-pill">⏳ Cooldown active: ' + Math.ceil(cooldownRemMs / 1000) + 's remaining (queue throttled)</div>'
+          : '';
+
+        const eqGroupHtml = inst.config.equivalenceGroup
+          ? ' | Group: <strong>' + escapeHtml(inst.config.equivalenceGroup) + '</strong>'
+          : '';
+
+        const latencyHtml = typeof inst.metrics.inferenceLatencyMs === "number"
+          ? inst.metrics.inferenceLatencyMs + ' ms <span style="color:var(--text-muted);font-size:0.75rem;">(ping ' + (inst.metrics.pingLatencyMs ?? 0) + ' ms)</span>'
+          : (inst.metrics.pingLatencyMs ?? inst.metrics.latencyMs ?? 0) + ' ms <span style="color:var(--text-muted);font-size:0.75rem;">(ping)</span>';
+
+        const maxConc = inst.metrics.maxConcurrency || inst.config.maxConcurrency || 1;
+
         card.innerHTML = \`
           <div class="instance-header">
             <span class="instance-title">\${escapeHtml(inst.config.name || inst.config.id)}\${persistedBadge}</span>
             <span class="badge \${badgeClass}">\${escapeHtml(inst.health)}</span>
           </div>
           <div class="instance-url">\${escapeHtml(inst.config.url)}</div>
-          <div style="font-size:0.8rem; color:var(--text-muted)">Roles: <strong>\${escapeHtml(inst.config.roles.join(", "))}</strong></div>
+          <div style="font-size:0.8rem; color:var(--text-muted)">Roles: <strong>\${escapeHtml(inst.config.roles.join(", "))}</strong>\${eqGroupHtml}</div>
           <div class="context-box">
             <div class="context-header">
               <span>Context (used / max)</span>
@@ -532,11 +572,12 @@ export class DaemonServer {
             </div>
           </div>
           <div class="instance-stats">
-            <div>Latency: <strong>\${inst.metrics.latencyMs || 0} ms</strong></div>
-            <div>In-Flight: <strong>\${inst.metrics.inFlightRequests || 0}</strong></div>
+            <div>Inference EMA: <strong>\${latencyHtml}</strong></div>
+            <div>In-Flight: <strong>\${inst.metrics.inFlightRequests || 0} / \${maxConc}</strong></div>
             <div>Success: <strong>\${inst.metrics.totalRequests || 0}</strong></div>
             <div>Errors: <strong style="color:var(--danger)">\${inst.metrics.failedRequests || 0}</strong></div>
           </div>
+          \${cooldownHtml}
           \${lastErrorHtml}
           <div>
             <div style="font-size:0.8rem; color:var(--text-muted); margin-bottom:4px;">Loaded Models:</div>
@@ -551,6 +592,7 @@ export class DaemonServer {
       }
 
       document.getElementById("inFlightCount").textContent = inFlight;
+      document.getElementById("queuedCount").textContent = report.queuedRequests || 0;
       document.getElementById("totalRequests").textContent = totalReq;
       document.getElementById("failedRequests").textContent = failedReq;
       renderLogs(report.recentLogs || []);
@@ -586,6 +628,9 @@ export class DaemonServer {
       const persist = document.getElementById("instPersist").checked;
       const maxCtxRaw = document.getElementById("instMaxContext").value.trim();
       const maxContextTokens = maxCtxRaw ? parseInt(maxCtxRaw, 10) : undefined;
+      const maxConcRaw = document.getElementById("instMaxConcurrency").value.trim();
+      const maxConcurrency = maxConcRaw ? parseInt(maxConcRaw, 10) : undefined;
+      const equivalenceGroup = document.getElementById("instEqGroup").value.trim() || undefined;
 
       await fetch("/api/instances", {
         method: "POST",
@@ -597,7 +642,9 @@ export class DaemonServer {
           roles: role === "all" ? ["all"] : [role],
           priority: 1,
           persist,
-          maxContextTokens: maxContextTokens && !Number.isNaN(maxContextTokens) ? maxContextTokens : undefined
+          maxContextTokens: maxContextTokens && !Number.isNaN(maxContextTokens) ? maxContextTokens : undefined,
+          maxConcurrency: maxConcurrency && !Number.isNaN(maxConcurrency) && maxConcurrency >= 1 ? maxConcurrency : undefined,
+          equivalenceGroup
         })
       });
 
@@ -605,6 +652,8 @@ export class DaemonServer {
       document.getElementById("instName").value = "";
       document.getElementById("instUrl").value = "";
       document.getElementById("instMaxContext").value = "";
+      document.getElementById("instMaxConcurrency").value = "";
+      document.getElementById("instEqGroup").value = "";
       await fetchState();
     }
 
@@ -727,6 +776,14 @@ export class DaemonServer {
               maxContextTokens:
                 typeof data.maxContextTokens === "number" && data.maxContextTokens > 0
                   ? Math.floor(data.maxContextTokens)
+                  : undefined,
+              maxConcurrency:
+                typeof data.maxConcurrency === "number" && data.maxConcurrency >= 1
+                  ? Math.floor(data.maxConcurrency)
+                  : undefined,
+              equivalenceGroup:
+                typeof data.equivalenceGroup === "string" && data.equivalenceGroup.trim().length > 0
+                  ? data.equivalenceGroup.trim()
                   : undefined,
             };
 

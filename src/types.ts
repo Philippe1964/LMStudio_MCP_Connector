@@ -141,7 +141,7 @@ export interface HealthCheckResult {
 }
 
 export type InstanceRole = "chat" | "embeddings" | "all";
-export type InstanceHealth = "ONLINE" | "OFFLINE" | "DEGRADED" | "UNKNOWN";
+export type InstanceHealth = "ONLINE" | "OFFLINE" | "DEGRADED" | "HALF_OPEN" | "UNKNOWN";
 
 export interface InstanceConfig {
   id: string;
@@ -152,14 +152,22 @@ export interface InstanceConfig {
   priority?: number | undefined;
   persisted?: boolean | undefined;
   maxContextTokens?: number | undefined;
+  maxConcurrency?: number | undefined;
+  equivalenceGroup?: string | undefined;
 }
 
 export interface InstanceMetrics {
   totalRequests: number;
   failedRequests: number;
   inFlightRequests: number;
+  maxConcurrency: number;
   latencyMs: number;
+  pingLatencyMs?: number | undefined;
+  inferenceLatencyMs?: number | undefined;
   lastCheckedAt?: number | undefined;
+  lastDispatchedAt?: number | undefined;
+  cooldownUntil?: number | undefined;
+  consecutiveSuccesses?: number | undefined;
   loadedModels: string[];
   contextUsedTokens?: number | undefined;
   contextMaxTokens?: number | undefined;
@@ -173,6 +181,8 @@ export type FailoverLogEvent =
   | "request_failed"
   | "failover"
   | "circuit_open"
+  | "cooldown_started"
+  | "queue_timeout"
   | "all_offline"
   | "health_check_failed"
   | "recovered";
@@ -202,6 +212,7 @@ export interface PoolStatusReport {
   instances: Array<InstanceRuntimeState & { activeModelNames: string[] }>;
   activeCount: number;
   totalCount: number;
+  queuedRequests: number;
   allOffline: boolean;
   recentLogs: FailoverLogEntry[];
 }

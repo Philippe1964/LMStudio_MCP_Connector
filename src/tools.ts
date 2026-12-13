@@ -113,22 +113,26 @@ export async function executeTool(
 
       try {
         const response = isPool
-          ? await (target as PoolManager).executeWithFailover("chat", async (client, instance) => {
-              const model = requestedModel || (await client.getDefaultModel("chat"));
-              const res = await client.chatCompletion({
-                model,
-                messages,
-                temperature,
-                max_tokens: maxTokens,
-              });
-              if (res.usage && typeof res.usage.total_tokens === "number") {
-                (target as PoolManager).recordContextUsage(
-                  instance.config.id,
-                  res.usage.total_tokens
-                );
-              }
-              return res;
-            })
+          ? await (target as PoolManager).executeWithFailover(
+              "chat",
+              async (client, instance) => {
+                const model = requestedModel || (await client.getDefaultModel("chat"));
+                const res = await client.chatCompletion({
+                  model,
+                  messages,
+                  temperature,
+                  max_tokens: maxTokens,
+                });
+                if (res.usage && typeof res.usage.total_tokens === "number") {
+                  (target as PoolManager).recordContextUsage(
+                    instance.config.id,
+                    res.usage.total_tokens
+                  );
+                }
+                return res;
+              },
+              { requestedModel }
+            )
           : await (async () => {
               const client = target as LmStudioClient;
               const model = requestedModel || (await client.getDefaultModel("chat"));
@@ -264,7 +268,8 @@ export async function executeTool(
                   );
                 }
                 return res;
-              }
+              },
+              { requestedModel }
             )
           : await (async () => {
               const client = target as LmStudioClient;
@@ -306,12 +311,27 @@ export async function executeTool(
         const report = await pool.forceCheckAll();
         const lines: string[] = [
           `LM Studio Pool Status: ${report.allOffline ? "OFFLINE (All instances down)" : "ONLINE"}`,
-          `Active Instances: ${report.activeCount} / ${report.totalCount}`,
+          `Active Instances: ${report.activeCount} / ${report.totalCount} | Queued Requests: ${report.queuedRequests}`,
           "",
         ];
 
         for (const inst of report.instances) {
           const persistLabel = inst.config.persisted ? " [persisted]" : "";
+          const groupLabel = inst.config.equivalenceGroup
+            ? ` | Group: ${inst.config.equivalenceGroup}`
+            : "";
+          const cooldownRemainingMs =
+            inst.metrics.cooldownUntil !== undefined
+              ? Math.max(0, inst.metrics.cooldownUntil - Date.now())
+              : 0;
+          const cooldownLabel =
+            cooldownRemainingMs > 0
+              ? ` | Cooldown: ${Math.ceil(cooldownRemainingMs / 1000)}s`
+              : "";
+          const latencyDetail =
+            inst.metrics.inferenceLatencyMs !== undefined
+              ? `Inference EMA: ${inst.metrics.inferenceLatencyMs}ms (Ping: ${inst.metrics.pingLatencyMs ?? inst.metrics.latencyMs}ms)`
+              : `Ping: ${inst.metrics.pingLatencyMs ?? inst.metrics.latencyMs}ms`;
           const ctxUsed =
             inst.metrics.contextUsedTokens !== undefined
               ? String(inst.metrics.contextUsedTokens)
@@ -326,8 +346,12 @@ export async function executeTool(
               ? ` (model max: ${inst.metrics.modelMaxContextTokens})`
               : "";
           lines.push(`• [${inst.config.id}] ${inst.config.url}${persistLabel}`);
-          lines.push(`  Status: ${inst.health} | Latency: ${inst.metrics.latencyMs}ms`);
-          lines.push(`  Roles: ${inst.config.roles.join(", ")}`);
+          lines.push(
+            `  Status: ${inst.health}${cooldownLabel} | ${latencyDetail}`
+          );
+          lines.push(
+            `  Roles: ${inst.config.roles.join(", ")}${groupLabel} | Concurrency: ${inst.metrics.inFlightRequests}/${inst.metrics.maxConcurrency}`
+          );
           lines.push(`  Context: ${ctxUsed} / ${ctxMax} tokens${modelMaxNote}`);
           lines.push(
             `  Requests: ${inst.metrics.totalRequests} OK / ${inst.metrics.failedRequests} errors`

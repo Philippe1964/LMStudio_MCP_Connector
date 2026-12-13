@@ -11,7 +11,7 @@ The Daemon mode in **LM Studio MCP Connector v2.0** embeds a native HTTP server 
 node dist/index.js --daemon
 
 # Launch on custom port with multiple cluster nodes:
-node dist/index.js --daemon --port 9123 --instances "http://127.0.0.1:1234,http://192.168.0.108:1234,http://192.168.0.43:1234"
+node dist/index.js --daemon --port 9123 --instances "http://127.0.0.1:1234,http://192.0.2.10:1234,http://192.0.2.20:1234"
 ```
 
 Open the dashboard in your web browser:  
@@ -22,45 +22,44 @@ Open the dashboard in your web browser:
 ## 🖥️ Dashboard Features
 
 ```text
-┌────────────────────────────────────────────────────────────────────────┐
-│  LM Studio MCP Connector [ ONLINE ]       [ ⚡ Quick Healthcheck ]     │
-│  Multi-Instance Load Balancer, Circuit Breaker & Fallback Controller  │
-├────────────────────────────────────────────────────────────────────────┤
-│  [ 3 / 3 ]           [ 0 ]              [ 42 ]             [ 0 ]       │
-│  Active Inst.     In-Flight Req.     Processed Req.     Failovers/Err. │
-├────────────────────────────────────────────────────────────────────────┤
-│  Configured LM Studio Instances                                        │
-│  ┌───────────────────────┐ ┌───────────────────────┐                  │
-│  │ instance-1 [ONLINE]   │ │ gpu-02 [ONLINE]       │                  │
-│  │ http://127.0.0.1:1234 │ │ 192.168.0.108:1234    │                  │
-│  │ Roles: all            │ │ Roles: all            │                  │
-│  │ Latency: 3ms          │ │ Latency: 4ms          │                  │
-│  │ Models: gemma-4-e4b   │ │ Models: gemma-4-e4b   │                  │
-│  │ [Test]      [Delete]  │ │ [Test]      [Delete]  │                  │
-│  └───────────────────────┘ └───────────────────────┘                  │
-├────────────────────────────────────────────────────────────────────────┤
-│  Add a New Instance                                                    │
-│  [ ID: gpu-04 ] [ URL: http://192.168.0.50:1234 ] [ Role: chat ]       │
-│  [ ＋ Add Instance to Pool ]                                          │
-└────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────┐
+│  LM Studio MCP Connector [ ONLINE ]               [ ⚡ Quick Healthcheck ]     │
+│  Multi-Instance Load Balancer, Circuit Breaker & Fallback Controller          │
+├────────────────────────────────────────────────────────────────────────────────┤
+│  [ 2 / 2 ]        [ 1 ]            [ 2 ]            [ 42 ]          [ 0 ]     │
+│  Active Inst.   In-Flight       Queued Req.      Processed OK   Failovers/Err.│
+├────────────────────────────────────────────────────────────────────────────────┤
+│  Configured LM Studio Instances                                                │
+│  ┌──────────────────────────┐ ┌──────────────────────────┐                    │
+│  │ gpu-01 [ONLINE]          │ │ gpu-02 [HALF_OPEN]       │                    │
+│  │ http://127.0.0.1:1234    │ │ http://192.0.2.10:1234   │                    │
+│  │ Roles: all | Group: code │ │ Roles: all | Group: code │                    │
+│  │ Inference EMA: 1420ms    │ │ ⏳ Cooldown: 12s left    │                    │
+│  │ In-Flight: 1 / 1         │ │ In-Flight: 0 / 1         │                    │
+│  │ [Test]          [Delete] │ │ [Test]          [Delete] │                    │
+│  └──────────────────────────┘ └──────────────────────────┘                    │
+├────────────────────────────────────────────────────────────────────────────────┤
+│  Add a New Instance                                                            │
+│  [ ID ] [ Name ] [ URL ] [ Role ] [ Max Context ] [ Max Concurrency ] [ Group ]│
+│  [ ＋ Add Instance to Pool ]                                                  │
+└────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 1. **Real-Time Global Metrics**:
-   - Total active instances over configured nodes.
-   - Live in-flight requests currently being computed by GPUs.
-   - Successful processed requests counter.
-   - Error and automatic failover counters.
+   - Active instances (`ONLINE` / `HALF_OPEN`) over total configured nodes.
+   - Live in-flight requests currently being processed across GPUs.
+   - **Queued Requests** waiting in the centralized work-stealing dispatch queue.
+   - Successful completions and failover/error counters.
 2. **Fallback Alert Banner**:
-   - Displays a prominent red warning whenever **all** local nodes are offline, signaling active Antigravity remote model fallback.
+   - Displays a prominent red warning whenever **all** local nodes are offline, signaling active remote model fallback.
 3. **Detailed Instance Cards**:
-   - Live status badges: 🟢 `ONLINE`, 🟡 `DEGRADED`, 🔴 `OFFLINE`.
-   - Latency in milliseconds and active models loaded in VRAM/RAM for each node.
-   - Individual test button to verify node health on demand.
+   - Live status badges: 🟢 `ONLINE`, 🔵 `HALF_OPEN`, 🟡 `DEGRADED`, 🔴 `OFFLINE`.
+   - Real **Inference EMA** latency alongside lightweight health-check ping RTT.
+   - Active concurrency slot usage (`In-Flight: X / maxConcurrency`), `Equivalence Group`, context window bar, and live **Cooldown** countdown pill when an instance is throttled.
 4. **Hot Configuration Management**:
-   - Form to add new instances dynamically with dedicated roles (`all`, `chat`, `embeddings`).
-   - One-click instance removal without restarting the daemon or interrupting active MCP sessions.
+   - Form to add or update instances dynamically (`roles`, `maxContextTokens`, `maxConcurrency`, `equivalenceGroup`, persistence toggle) without restarting the daemon.
 5. **Server-Sent Events (SSE)**:
-   - Dashboard automatically subscribes to `/api/events`, receiving state updates and metrics pushes without browser refresh.
+   - Dashboard subscribes to `/api/events`, receiving instant state pushes without page refresh.
 
 ---
 
@@ -71,10 +70,12 @@ The embedded HTTP server exposes the following endpoints:
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/` | Web GUI Dashboard HTML page. |
-| `GET` | `/api/status` | Returns complete pool report, latencies, and metric counters (JSON). |
+| `GET` | `/api/status` | Returns complete pool report, `queuedRequests`, latencies, cooldowns, and metric counters (JSON). |
+| `GET` | `/api/logs` | Returns recent structured failover, cooldown, queue-timeout, and recovery logs (JSON). |
+| `DELETE` | `/api/logs` | Clears in-memory failover logs. |
 | `POST` | `/api/healthcheck` | Triggers an immediate health probe across all instances. |
 | `POST` | `/api/instances/:id/check` | Triggers a health probe for a specific instance. |
-| `POST` | `/api/instances` | Adds or updates an instance (`{ id, name, url, roles, priority }`). |
-| `DELETE` | `/api/instances/:id` | Removes an instance from the pool. |
+| `POST` | `/api/instances` | Adds or updates an instance (`{ id, name, url, apiKey, roles, priority, maxContextTokens, maxConcurrency, equivalenceGroup, persist }`). |
+| `DELETE` | `/api/instances/:id` | Removes an instance from the pool (and persisted config if persisted). |
 | `GET` | `/api/events` | Real-time Server-Sent Events (SSE) stream pushing state changes. |
 | `POST` | `/mcp` or `/rpc` | HTTP endpoint executing MCP JSON-RPC 2.0 requests. |

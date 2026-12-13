@@ -56,6 +56,16 @@ function sanitizeInstanceConfig(raw: unknown): InstanceConfig | null {
   ) {
     config.maxContextTokens = Math.floor(obj["maxContextTokens"]);
   }
+  if (
+    typeof obj["maxConcurrency"] === "number" &&
+    Number.isFinite(obj["maxConcurrency"]) &&
+    obj["maxConcurrency"] > 0
+  ) {
+    config.maxConcurrency = Math.floor(obj["maxConcurrency"]);
+  }
+  if (typeof obj["equivalenceGroup"] === "string" && obj["equivalenceGroup"].trim().length > 0) {
+    config.equivalenceGroup = obj["equivalenceGroup"].trim();
+  }
 
   return config;
 }

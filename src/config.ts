@@ -23,6 +23,12 @@ export interface ServerConfig {
   instances: InstanceConfig[];
   healthCheckIntervalMs: number;
   maxConsecutiveFailures: number;
+  defaultMaxConcurrency?: number | undefined;
+  cooldownBaseMs?: number | undefined;
+  cooldownMaxMs?: number | undefined;
+  queueTimeoutMs?: number | undefined;
+  maxQueueSize?: number | undefined;
+  halfOpenPacingMs?: number | undefined;
   persistFilePath?: string | undefined;
 }
 
@@ -33,6 +39,12 @@ export const DEFAULT_TIMEOUT_MS = 60000;
 export const DEFAULT_DAEMON_PORT = 9123;
 export const DEFAULT_HEALTH_CHECK_INTERVAL_MS = 15000;
 export const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
+export const DEFAULT_MAX_CONCURRENCY = 1;
+export const DEFAULT_COOLDOWN_BASE_MS = 15000;
+export const DEFAULT_COOLDOWN_MAX_MS = 120000;
+export const DEFAULT_QUEUE_TIMEOUT_MS = 120000;
+export const DEFAULT_MAX_QUEUE_SIZE = 100;
+export const DEFAULT_HALF_OPEN_PACING_MS = 3000;
 
 export function parseInstancesString(raw: string): InstanceConfig[] {
   const trimmed = raw.trim();
@@ -65,6 +77,14 @@ export function parseInstancesString(raw: string): InstanceConfig[] {
               maxContextTokens:
                 typeof obj["maxContextTokens"] === "number" && obj["maxContextTokens"] > 0
                   ? Math.floor(obj["maxContextTokens"])
+                  : undefined,
+              maxConcurrency:
+                typeof obj["maxConcurrency"] === "number" && obj["maxConcurrency"] > 0
+                  ? Math.floor(obj["maxConcurrency"])
+                  : undefined,
+              equivalenceGroup:
+                typeof obj["equivalenceGroup"] === "string" && obj["equivalenceGroup"].trim().length > 0
+                  ? obj["equivalenceGroup"].trim()
                   : undefined,
             });
           }
@@ -114,6 +134,42 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
     ? parseInt(process.env.LMSTUDIO_HEALTH_INTERVAL_MS, 10)
     : DEFAULT_HEALTH_CHECK_INTERVAL_MS;
   let maxConsecutiveFailures = DEFAULT_MAX_CONSECUTIVE_FAILURES;
+  let defaultMaxConcurrency = process.env.LMSTUDIO_MAX_CONCURRENCY
+    ? parseInt(process.env.LMSTUDIO_MAX_CONCURRENCY, 10)
+    : DEFAULT_MAX_CONCURRENCY;
+  if (Number.isNaN(defaultMaxConcurrency) || defaultMaxConcurrency < 1) {
+    defaultMaxConcurrency = DEFAULT_MAX_CONCURRENCY;
+  }
+  let cooldownBaseMs = process.env.LMSTUDIO_COOLDOWN_BASE_MS
+    ? parseInt(process.env.LMSTUDIO_COOLDOWN_BASE_MS, 10)
+    : DEFAULT_COOLDOWN_BASE_MS;
+  if (Number.isNaN(cooldownBaseMs) || cooldownBaseMs < 0) {
+    cooldownBaseMs = DEFAULT_COOLDOWN_BASE_MS;
+  }
+  let cooldownMaxMs = process.env.LMSTUDIO_COOLDOWN_MAX_MS
+    ? parseInt(process.env.LMSTUDIO_COOLDOWN_MAX_MS, 10)
+    : DEFAULT_COOLDOWN_MAX_MS;
+  if (Number.isNaN(cooldownMaxMs) || cooldownMaxMs < 0) {
+    cooldownMaxMs = DEFAULT_COOLDOWN_MAX_MS;
+  }
+  let queueTimeoutMs = process.env.LMSTUDIO_QUEUE_TIMEOUT_MS
+    ? parseInt(process.env.LMSTUDIO_QUEUE_TIMEOUT_MS, 10)
+    : DEFAULT_QUEUE_TIMEOUT_MS;
+  if (Number.isNaN(queueTimeoutMs) || queueTimeoutMs < 1) {
+    queueTimeoutMs = DEFAULT_QUEUE_TIMEOUT_MS;
+  }
+  let maxQueueSize = process.env.LMSTUDIO_MAX_QUEUE_SIZE
+    ? parseInt(process.env.LMSTUDIO_MAX_QUEUE_SIZE, 10)
+    : DEFAULT_MAX_QUEUE_SIZE;
+  if (Number.isNaN(maxQueueSize) || maxQueueSize < 1) {
+    maxQueueSize = DEFAULT_MAX_QUEUE_SIZE;
+  }
+  let halfOpenPacingMs = process.env.LMSTUDIO_HALF_OPEN_PACING_MS
+    ? parseInt(process.env.LMSTUDIO_HALF_OPEN_PACING_MS, 10)
+    : DEFAULT_HALF_OPEN_PACING_MS;
+  if (Number.isNaN(halfOpenPacingMs) || halfOpenPacingMs < 0) {
+    halfOpenPacingMs = DEFAULT_HALF_OPEN_PACING_MS;
+  }
   let persistFilePath = getDefaultPersistFilePath();
 
   let instances: InstanceConfig[] = [];
@@ -185,6 +241,14 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
     } else if (arg.startsWith("--embed-model=")) {
       fallbackEmbedModel = arg.split("=")[1] ?? fallbackEmbedModel;
     }
+    // Max concurrency flag: --max-concurrency <n>
+    else if (arg === "--max-concurrency" && argv[i + 1]) {
+      const parsed = parseInt(argv[++i]!, 10);
+      if (!Number.isNaN(parsed) && parsed > 0) defaultMaxConcurrency = parsed;
+    } else if (arg.startsWith("--max-concurrency=")) {
+      const parsed = parseInt(arg.split("=")[1] ?? "", 10);
+      if (!Number.isNaN(parsed) && parsed > 0) defaultMaxConcurrency = parsed;
+    }
     // Persist file flag: --persist-file <path>
     else if (arg === "--persist-file" && argv[i + 1]) {
       persistFilePath = argv[++i]!;
@@ -242,6 +306,12 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
     instances,
     healthCheckIntervalMs,
     maxConsecutiveFailures,
+    defaultMaxConcurrency,
+    cooldownBaseMs,
+    cooldownMaxMs,
+    queueTimeoutMs,
+    maxQueueSize,
+    halfOpenPacingMs,
     persistFilePath,
   };
 }

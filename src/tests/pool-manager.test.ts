@@ -128,3 +128,162 @@ test("PoolManager allows dynamic addition and removal of instances", () => {
   pool.destroy();
 });
 
+test("PoolManager work-stealing queue prevents pile-up on slow instance while fast instance drains backlog", async () => {
+  const json = JSON.stringify([
+    { id: "slow-gpu", url: "http://10.0.0.1:1234", roles: ["all"], priority: 2, maxConcurrency: 1 },
+    { id: "fast-gpu", url: "http://10.0.0.2:1234", roles: ["all"], priority: 1, maxConcurrency: 1 },
+  ]);
+  const config = parseCliAndEnvConfig(["--instances", json]);
+  config.cooldownBaseMs = 100;
+  config.halfOpenPacingMs = 0;
+
+  const pool = new PoolManager(config);
+  const slow = pool.getInstance("slow-gpu")!;
+  const fast = pool.getInstance("fast-gpu")!;
+  slow.health = "ONLINE";
+  fast.health = "ONLINE";
+
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve;
+  });
+
+  const handledBy: Record<string, number> = { "slow-gpu": 0, "fast-gpu": 0 };
+  let maxObservedInFlightSlow = 0;
+  let maxObservedInFlightFast = 0;
+  let sawQueuedRequests = false;
+
+  // Fire 5 concurrent requests:
+  // Req 1 goes to slow-gpu (priority 2, stays blocked on slowGate).
+  // Req 2 goes to fast-gpu (finishes in 10ms).
+  // Req 3, 4, 5 wait in the central pool queue and get stolen by fast-gpu as soon as it finishes!
+  const promises = Array.from({ length: 5 }, (_, idx) =>
+    pool.executeWithFailover("chat", async (_client, inst) => {
+      if (inst.config.id === "slow-gpu") {
+        maxObservedInFlightSlow = Math.max(maxObservedInFlightSlow, inst.metrics.inFlightRequests);
+        handledBy["slow-gpu"] = (handledBy["slow-gpu"] ?? 0) + 1;
+        await slowGate;
+        return `req-${idx}:slow`;
+      } else {
+        maxObservedInFlightFast = Math.max(maxObservedInFlightFast, inst.metrics.inFlightRequests);
+        handledBy["fast-gpu"] = (handledBy["fast-gpu"] ?? 0) + 1;
+        if (pool.getQueuedCount() > 0) {
+          sawQueuedRequests = true;
+        }
+        await new Promise((r) => setTimeout(r, 12));
+        return `req-${idx}:fast`;
+      }
+    })
+  );
+
+  // Wait briefly for fast-gpu to drain the queued requests while slow-gpu is still busy
+  await new Promise((r) => setTimeout(r, 120));
+  releaseSlow();
+
+  const results = await Promise.all(promises);
+  assert.equal(results.length, 5);
+  assert.equal(maxObservedInFlightSlow, 1, "slow-gpu must never exceed maxConcurrency=1");
+  assert.equal(maxObservedInFlightFast, 1, "fast-gpu must never exceed maxConcurrency=1");
+  assert.equal(sawQueuedRequests, true, "overflow requests should wait in central pool queue");
+  assert.equal(handledBy["slow-gpu"], 1, "slow-gpu should only have held 1 request");
+  assert.equal(handledBy["fast-gpu"], 4, "fast-gpu should have drained all 4 remaining requests");
+  assert.equal(pool.getQueuedCount(), 0);
+
+  pool.destroy();
+});
+
+test("PoolManager applies exponential cooldown, HALF_OPEN progressive recovery, and protects cooldown from ping health checks", async () => {
+  const json = JSON.stringify([
+    { id: "flaky-gpu", url: "http://10.0.0.1:1234", roles: ["all"], priority: 2, maxConcurrency: 2 },
+    { id: "stable-gpu", url: "http://10.0.0.2:1234", roles: ["all"], priority: 1, maxConcurrency: 2 },
+  ]);
+  const config = parseCliAndEnvConfig(["--instances", json]);
+  config.cooldownBaseMs = 80;
+  config.cooldownMaxMs = 320;
+  config.halfOpenPacingMs = 20;
+
+  const pool = new PoolManager(config);
+  const flaky = pool.getInstance("flaky-gpu")!;
+  const stable = pool.getInstance("stable-gpu")!;
+  flaky.health = "ONLINE";
+  stable.health = "ONLINE";
+
+  // 1. Trigger a failure on flaky-gpu -> fails over to stable-gpu and puts flaky-gpu in cooldown
+  const firstRes = await pool.executeWithFailover("chat", async (_client, inst) => {
+    if (inst.config.id === "flaky-gpu") {
+      throw new Error("Inference timeout");
+    }
+    return "from-stable";
+  });
+  assert.equal(firstRes, "from-stable");
+  assert.equal(flaky.health, "DEGRADED");
+  assert.equal(pool.isInCooldown(flaky), true);
+  assert.equal(pool.getEffectiveMaxConcurrency(flaky), 1, "DEGRADED instance throttled to concurrency 1");
+
+  // 2. While flaky-gpu is in cooldown, a subsequent request must go directly to stable-gpu (never touching flaky-gpu)
+  const calledIds: string[] = [];
+  await pool.executeWithFailover("chat", async (_client, inst) => {
+    calledIds.push(inst.config.id);
+    return "ok";
+  });
+  assert.deepEqual(calledIds, ["stable-gpu"]);
+
+  // 3. Simulate health check returning ONLINE during active cooldown: must NOT reset cooldown or overwrite inference EMA
+  flaky.metrics.inferenceLatencyMs = 4500;
+  flaky.client.checkHealth = async () => ({
+    status: "ONLINE",
+    endpoint: flaky.config.url,
+    latencyMs: 3,
+    activeModelsCount: 1,
+    modelNames: ["qwen4"],
+  });
+  await pool.checkInstanceHealth("flaky-gpu");
+  assert.equal(pool.isInCooldown(flaky), true, "ping health check must not bypass active cooldown");
+  assert.equal(flaky.metrics.inferenceLatencyMs, 4500, "ping latency must not overwrite inference EMA");
+  assert.equal(flaky.metrics.pingLatencyMs, 3);
+
+  // 4. Wait for cooldown to expire -> flaky-gpu transitions to HALF_OPEN with effective maxConcurrency=1
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(pool.isInCooldown(flaky), false);
+  assert.equal(flaky.health, "HALF_OPEN");
+  assert.equal(pool.getEffectiveMaxConcurrency(flaky), 1);
+
+  pool.destroy();
+});
+
+test("PoolManager routes by equivalenceGroup and shares failover within equivalent model groups", () => {
+  const json = JSON.stringify([
+    { id: "gpu-a", url: "http://10.0.0.1:1234", roles: ["chat"], equivalenceGroup: "tier-fast" },
+    { id: "gpu-b", url: "http://10.0.0.2:1234", roles: ["chat"], equivalenceGroup: "tier-fast" },
+    { id: "gpu-c", url: "http://10.0.0.3:1234", roles: ["chat"], equivalenceGroup: "tier-heavy" },
+  ]);
+  const config = parseCliAndEnvConfig(["--instances", json]);
+  const pool = new PoolManager(config);
+
+  const gpuA = pool.getInstance("gpu-a")!;
+  const gpuB = pool.getInstance("gpu-b")!;
+  const gpuC = pool.getInstance("gpu-c")!;
+  gpuA.health = "ONLINE";
+  gpuB.health = "ONLINE";
+  gpuC.health = "ONLINE";
+  gpuA.metrics.loadedModels = ["qwen3:4b"];
+  gpuB.metrics.loadedModels = ["qwen3.5:4b"];
+  gpuC.metrics.loadedModels = ["qwen4:35b"];
+
+  // Requesting qwen3:4b should prefer gpu-a AND its equivalenceGroup peer gpu-b before gpu-c
+  const candidates = pool.selectCandidates("chat", { requestedModel: "qwen3:4b" });
+  assert.deepEqual(
+    candidates.map((c) => c.config.id),
+    ["gpu-a", "gpu-b", "gpu-c"]
+  );
+
+  // Explicit equivalenceGroup filter returns only instances in that group
+  const heavyOnly = pool.selectCandidates("chat", { equivalenceGroup: "tier-heavy" });
+  assert.deepEqual(
+    heavyOnly.map((c) => c.config.id),
+    ["gpu-c"]
+  );
+
+  pool.destroy();
+});
+
