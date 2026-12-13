@@ -16,6 +16,7 @@ import {
   DEFAULT_MAX_CONCURRENCY,
   DEFAULT_MAX_QUEUE_SIZE,
   DEFAULT_QUEUE_TIMEOUT_MS,
+  DEFAULT_ROUTING_STRATEGY,
   type ServerConfig,
 } from "./config.js";
 import {
@@ -30,6 +31,7 @@ import type {
   InstanceRole,
   InstanceRuntimeState,
   PoolStatusReport,
+  RoutingStrategy,
 } from "./types.js";
 import { REMOTE_FALLBACK_DIRECTIVE } from "./types.js";
 
@@ -82,12 +84,14 @@ export class PoolManager extends EventEmitter {
   private readonly queueTimeoutMs: number;
   private readonly maxQueueSize: number;
   private readonly halfOpenPacingMs: number;
+  private readonly routingStrategy: RoutingStrategy;
 
   private readonly instances = new Map<string, ManagedInstance>();
   private readonly logs: FailoverLogEntry[] = [];
   private readonly waitQueue: QueuedWaiter[] = [];
   private readonly instanceTimers = new Map<string, NodeJS.Timeout>();
   private logSeq = 0;
+  private dispatchSeq = 0;
   private healthIntervalTimer: NodeJS.Timeout | null = null;
   private isDestroyed = false;
 
@@ -110,6 +114,7 @@ export class PoolManager extends EventEmitter {
       0,
       Math.floor(config.halfOpenPacingMs ?? DEFAULT_HALF_OPEN_PACING_MS)
     );
+    this.routingStrategy = config.routingStrategy ?? DEFAULT_ROUTING_STRATEGY;
 
     for (const instConfig of config.instances) {
       this.registerInstance(instConfig);
@@ -414,26 +419,38 @@ export class PoolManager extends EventEmitter {
       const pacedB = this.isInPacingDelay(b, now) ? 1 : 0;
       if (pacedA !== pacedB) return pacedA - pacedB;
 
-      // Real inference latency EMA (only breaks ties when difference exceeds 20% tolerance band)
+      const seqA = a.metrics.lastDispatchSeq ?? 0;
+      const seqB = b.metrics.lastDispatchSeq ?? 0;
+      const prioA = a.config.priority ?? 1;
+      const prioB = b.config.priority ?? 1;
       const latA = a.metrics.inferenceLatencyMs;
       const latB = b.metrics.inferenceLatencyMs;
+
+      if (this.routingStrategy === "round-robin") {
+        // Strict rotation across equally-loaded healthy instances (least-recently-dispatched first)
+        if (seqA !== seqB) return seqA - seqB;
+        // Cold-start tie-breaker: higher priority first, then lower latency
+        if (prioA !== prioB) return prioB - prioA;
+        if (latA !== undefined && latB !== undefined && latA !== latB) return latA - latB;
+        return a.metrics.latencyMs - b.metrics.latencyMs;
+      }
+
+      if (this.routingStrategy === "priority") {
+        if (prioA !== prioB) return prioB - prioA;
+        if (seqA !== seqB) return seqA - seqB;
+        if (latA !== undefined && latB !== undefined && latA !== latB) return latA - latB;
+        return a.metrics.latencyMs - b.metrics.latencyMs;
+      }
+
+      // "latency" strategy: real inference latency EMA (>20% diff), then priority, then rotation
       if (latA !== undefined && latB !== undefined) {
         const maxLat = Math.max(latA, latB);
         if (maxLat > 0 && Math.abs(latA - latB) / maxLat > LATENCY_TIE_TOLERANCE) {
           return latA - latB;
         }
       }
-
-      // Priority (higher number = higher priority)
-      const prioA = a.config.priority ?? 1;
-      const prioB = b.config.priority ?? 1;
       if (prioA !== prioB) return prioB - prioA;
-
-      // Least-recently-dispatched for fair round-robin among equivalent ties
-      const lastA = a.metrics.lastDispatchedAt ?? 0;
-      const lastB = b.metrics.lastDispatchedAt ?? 0;
-      if (lastA !== lastB) return lastA - lastB;
-
+      if (seqA !== seqB) return seqA - seqB;
       return a.metrics.latencyMs - b.metrics.latencyMs;
     });
   }
@@ -556,6 +573,7 @@ export class PoolManager extends EventEmitter {
   private claimSlot(instance: ManagedInstance, now: number): ManagedInstance {
     instance.metrics.inFlightRequests++;
     instance.metrics.lastDispatchedAt = now;
+    instance.metrics.lastDispatchSeq = ++this.dispatchSeq;
     this.emitChange();
     return instance;
   }

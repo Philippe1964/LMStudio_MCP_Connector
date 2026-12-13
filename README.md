@@ -16,7 +16,7 @@ A standalone, modern, ultra-resilient **Model Context Protocol (MCP)** server an
 
 ## 🌟 What's New in Version 2.0.0
 
-- 🔀 **Multi-Instance Work-Stealing Queue & Load Balancing**: Configure multiple LM Studio / OpenAI-compatible machines with per-instance `maxConcurrency` (default `1`) and optional `equivalenceGroup`. Overflow requests wait in a centralized pool FIFO queue so any idle equivalent instance immediately steals the next task, ranked by load ratio, real inference EMA latency, priority, and LRU fairness.
+- 🔀 **Multi-Instance Work-Stealing Queue & Round-Robin Load Balancing**: Configure multiple LM Studio / OpenAI-compatible machines with per-instance `maxConcurrency` (default `1`) and optional `equivalenceGroup`. Overflow requests wait in a centralized pool FIFO queue so any idle equivalent instance immediately steals the next task, while healthy idle instances rotate strictly in **Round-Robin** order (configurable via `--routing-strategy`: `round-robin` | `priority` | `latency`).
 - 🛡️ **Automatic Failover, Exponential Cooldown & Progressive `HALF_OPEN` Recovery**: On failure or timeout, instances enter exponential backoff cooldown (`15s → 30s → 60s → 120s`) before progressive `HALF_OPEN` recovery (`maxConcurrency = 1` + pacing). Background `/v1/models` health pings update `pingLatencyMs` without resetting active cooldowns or overwriting real inference EMA latency.
 - ⚡ **Antigravity Remote Fallback Directive**: If **all** local instances become unavailable, the connector returns a structured diagnostic (`REMOTE FALLBACK REQUIRED`) instructing the calling agent to complete the task using its native remote LLMs without failing the execution.
 - 🖥️ **HTTP Daemon & Embedded Real-Time Web GUI**: Run with `--daemon` to host a web dashboard (`http://127.0.0.1:9123/`) for live monitoring (latency, in-flight requests, loaded models) and hot-reloading instance configurations without restarting.
@@ -82,6 +82,7 @@ Options:
   --no-proxy, --standalone       Disable daemon proxy bridge and force local standalone execution
   --instances <urls/json>        Multi-instance list (comma-separated URLs or JSON array)
   --max-concurrency <n>          Default max concurrent requests per instance (default: 1)
+  --routing-strategy <mode>      Tie-breaking strategy: round-robin (default), priority, or latency
   --url, -u <url>                Primary LM Studio API URL (default: http://127.0.0.1:1234)
   --model, -m <name>             Model to use or fallback chat model (default: auto-detected)
   --fallback-chat-model <name>   Alias for --model
@@ -122,7 +123,7 @@ When all local LM Studio instances are offline or unreachable:
 
 The project is governed by an automated Quality Gate enforcing strict TypeScript typing and native tests:
 ```bash
-# Run TypeScript strict checks and all 37 unit & integration tests:
+# Run TypeScript strict checks and all 38 unit & integration tests:
 node scripts/quality_gate_hook.js --cli
 ```
 

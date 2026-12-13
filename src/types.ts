@@ -142,6 +142,7 @@ export interface HealthCheckResult {
 
 export type InstanceRole = "chat" | "embeddings" | "all";
 export type InstanceHealth = "ONLINE" | "OFFLINE" | "DEGRADED" | "HALF_OPEN" | "UNKNOWN";
+export type RoutingStrategy = "round-robin" | "priority" | "latency";
 
 export interface InstanceConfig {
   id: string;
@@ -166,6 +167,7 @@ export interface InstanceMetrics {
   inferenceLatencyMs?: number | undefined;
   lastCheckedAt?: number | undefined;
   lastDispatchedAt?: number | undefined;
+  lastDispatchSeq?: number | undefined;
   cooldownUntil?: number | undefined;
   consecutiveSuccesses?: number | undefined;
   loadedModels: string[];

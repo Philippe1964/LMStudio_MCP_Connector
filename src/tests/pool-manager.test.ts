@@ -287,3 +287,39 @@ test("PoolManager routes by equivalenceGroup and shares failover within equivale
   pool.destroy();
 });
 
+test("PoolManager rotates sequential requests across healthy instances in round-robin order even with different priorities and latencies", async () => {
+  const json = JSON.stringify([
+    { id: "gpu-high", url: "http://10.0.0.1:1234", roles: ["all"], priority: 2, maxConcurrency: 1 },
+    { id: "gpu-low", url: "http://10.0.0.2:1234", roles: ["all"], priority: 1, maxConcurrency: 1 },
+  ]);
+  const config = parseCliAndEnvConfig(["--instances", json]);
+  const pool = new PoolManager(config);
+
+  const high = pool.getInstance("gpu-high")!;
+  const low = pool.getInstance("gpu-low")!;
+  high.health = "ONLINE";
+  low.health = "ONLINE";
+  high.metrics.inferenceLatencyMs = 500;
+  low.metrics.inferenceLatencyMs = 2500;
+
+  const sequence: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    await pool.executeWithFailover("chat", async (_client, inst) => {
+      sequence.push(inst.config.id);
+      return "ok";
+    });
+  }
+
+  // Cold start picks higher priority (gpu-high), then strictly rotates across healthy idle machines
+  assert.deepEqual(sequence, [
+    "gpu-high",
+    "gpu-low",
+    "gpu-high",
+    "gpu-low",
+    "gpu-high",
+    "gpu-low",
+  ]);
+
+  pool.destroy();
+});
+

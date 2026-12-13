@@ -34,12 +34,17 @@ flowchart TD
     A["Incoming Request (e.g. lmstudio_chat)"] --> B["Filter by role, equivalenceGroup & requestedModel"]
     B --> C["Rank by Availability Tier (ONLINE > UNKNOWN > HALF_OPEN/DEGRADED > Cooldown > OFFLINE)"]
     C --> D["Rank by Load Ratio (inFlightRequests / effectiveMaxConcurrency)"]
-    D --> E["Rank by Real Inference EMA Latency (>20% diff), then Priority, then LRU"]
+    D --> E["Rotate across idle peers (Round-Robin default, or priority / latency)"]
     E --> F{"Ready instance with free slot?"}
     F -- "Yes" --> G["Dispatch immediately (inFlight++)"]
     F -- "No (all eligible busy or paced)" --> H["Hold in Pool FIFO Queue (work-stealing)"]
     H --> I["Any eligible instance finishes -> drains next queued request"]
 ```
+
+### Routing Strategies (`LMSTUDIO_ROUTING_STRATEGY` / `--routing-strategy`)
+- **`round-robin` (default)**: Among equally-loaded healthy instances, strictly rotates requests using a monotonic dispatch sequence (`A → B → A → B`), preventing a single fast or higher-priority machine from monopolizing sequential traffic. `priority` breaks cold-start ties.
+- **`priority`**: Always prefers higher `priority` instances first when idle, falling back to rotation among equal priorities.
+- **`latency`**: Prefers instances with significantly lower real inference EMA latency (`>20%` difference), then priority, then rotation.
 
 ### Example Behavior
 - `gpu-a` (`maxConcurrency: 1`, slow) takes Request 1.
@@ -67,6 +72,7 @@ node dist/index.js --instances '[
 ```env
 LMSTUDIO_INSTANCES=[{"id":"gpu-01","url":"http://127.0.0.1:1234","roles":["all"],"maxConcurrency":1,"equivalenceGroup":"coding"},{"id":"gpu-02","url":"http://192.0.2.10:1234","roles":["all"],"maxConcurrency":1,"equivalenceGroup":"coding"}]
 LMSTUDIO_MAX_CONCURRENCY=1
+LMSTUDIO_ROUTING_STRATEGY=round-robin
 LMSTUDIO_QUEUE_TIMEOUT_MS=120000
 LMSTUDIO_MAX_QUEUE_SIZE=100
 ```

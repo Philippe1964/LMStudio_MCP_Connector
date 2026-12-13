@@ -7,7 +7,7 @@
  * Server Configuration & CLI Arguments Parser
  */
 
-import type { InstanceConfig } from "./types.js";
+import type { InstanceConfig, RoutingStrategy } from "./types.js";
 import { getDefaultPersistFilePath, loadPersistedInstances } from "./persistence.js";
 
 export interface ServerConfig {
@@ -29,6 +29,7 @@ export interface ServerConfig {
   queueTimeoutMs?: number | undefined;
   maxQueueSize?: number | undefined;
   halfOpenPacingMs?: number | undefined;
+  routingStrategy?: RoutingStrategy | undefined;
   persistFilePath?: string | undefined;
 }
 
@@ -45,6 +46,16 @@ export const DEFAULT_COOLDOWN_MAX_MS = 120000;
 export const DEFAULT_QUEUE_TIMEOUT_MS = 120000;
 export const DEFAULT_MAX_QUEUE_SIZE = 100;
 export const DEFAULT_HALF_OPEN_PACING_MS = 3000;
+export const DEFAULT_ROUTING_STRATEGY: RoutingStrategy = "round-robin";
+
+function parseRoutingStrategy(raw: string | undefined): RoutingStrategy | undefined {
+  if (!raw) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "round-robin" || normalized === "priority" || normalized === "latency") {
+    return normalized;
+  }
+  return undefined;
+}
 
 export function parseInstancesString(raw: string): InstanceConfig[] {
   const trimmed = raw.trim();
@@ -170,6 +181,8 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
   if (Number.isNaN(halfOpenPacingMs) || halfOpenPacingMs < 0) {
     halfOpenPacingMs = DEFAULT_HALF_OPEN_PACING_MS;
   }
+  let routingStrategy: RoutingStrategy =
+    parseRoutingStrategy(process.env.LMSTUDIO_ROUTING_STRATEGY) ?? DEFAULT_ROUTING_STRATEGY;
   let persistFilePath = getDefaultPersistFilePath();
 
   let instances: InstanceConfig[] = [];
@@ -249,6 +262,14 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
       const parsed = parseInt(arg.split("=")[1] ?? "", 10);
       if (!Number.isNaN(parsed) && parsed > 0) defaultMaxConcurrency = parsed;
     }
+    // Routing strategy flag: --routing-strategy <round-robin|priority|latency>
+    else if (arg === "--routing-strategy" && argv[i + 1]) {
+      const parsed = parseRoutingStrategy(argv[++i]);
+      if (parsed) routingStrategy = parsed;
+    } else if (arg.startsWith("--routing-strategy=")) {
+      const parsed = parseRoutingStrategy(arg.split("=")[1]);
+      if (parsed) routingStrategy = parsed;
+    }
     // Persist file flag: --persist-file <path>
     else if (arg === "--persist-file" && argv[i + 1]) {
       persistFilePath = argv[++i]!;
@@ -312,6 +333,7 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
     queueTimeoutMs,
     maxQueueSize,
     halfOpenPacingMs,
+    routingStrategy,
     persistFilePath,
   };
 }
