@@ -46,6 +46,9 @@ function sanitizeInstanceConfig(raw: unknown): InstanceConfig | null {
   if (typeof obj["name"] === "string" && obj["name"].trim().length > 0) {
     config.name = obj["name"].trim();
   }
+  if (typeof obj["apiKey"] === "string" && obj["apiKey"].trim().length > 0) {
+    config.apiKey = obj["apiKey"].trim();
+  }
   if (
     typeof obj["maxContextTokens"] === "number" &&
     Number.isFinite(obj["maxContextTokens"]) &&

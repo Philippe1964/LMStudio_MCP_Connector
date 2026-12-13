@@ -147,6 +147,7 @@ export interface InstanceConfig {
   id: string;
   name?: string | undefined;
   url: string;
+  apiKey?: string | undefined;
   roles: InstanceRole[];
   priority?: number | undefined;
   persisted?: boolean | undefined;

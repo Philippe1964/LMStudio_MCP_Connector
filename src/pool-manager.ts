@@ -101,6 +101,7 @@ export class PoolManager extends EventEmitter {
   private registerInstance(instConfig: InstanceConfig): ManagedInstance {
     const client = new LmStudioClient({
       baseUrl: instConfig.url,
+      apiKey: instConfig.apiKey,
       fallbackChatModel: this.config.fallbackChatModel,
       fallbackEmbedModel: this.config.fallbackEmbedModel,
       timeoutMs: this.config.timeoutMs,
@@ -150,10 +151,14 @@ export class PoolManager extends EventEmitter {
       if (normalizedConfig.maxContextTokens !== undefined) {
         existing.metrics.contextMaxTokens = normalizedConfig.maxContextTokens;
       }
-      // Re-instantiate client if URL changed
-      if (existing.client.getBaseUrl() !== normalizedConfig.url) {
+      // Re-instantiate client if URL or API key changed
+      if (
+        existing.client.getBaseUrl() !== normalizedConfig.url ||
+        existing.client.getApiKey() !== normalizedConfig.apiKey
+      ) {
         existing.client = new LmStudioClient({
           baseUrl: normalizedConfig.url,
+          apiKey: normalizedConfig.apiKey,
           fallbackChatModel: this.config.fallbackChatModel,
           fallbackEmbedModel: this.config.fallbackEmbedModel,
           timeoutMs: this.config.timeoutMs,
@@ -204,13 +209,16 @@ export class PoolManager extends EventEmitter {
 
   public getPoolReport(): PoolStatusReport {
     const instances = Array.from(this.instances.values());
-    const reportList = instances.map((inst) => ({
-      config: inst.config,
-      health: inst.health,
-      metrics: { ...inst.metrics },
-      consecutiveFailures: inst.consecutiveFailures,
-      activeModelNames: inst.metrics.loadedModels,
-    }));
+    const reportList = instances.map((inst) => {
+      const { apiKey: _redactedApiKey, ...safeConfig } = inst.config;
+      return {
+        config: safeConfig,
+        health: inst.health,
+        metrics: { ...inst.metrics },
+        consecutiveFailures: inst.consecutiveFailures,
+        activeModelNames: inst.metrics.loadedModels,
+      };
+    });
 
     const activeCount = instances.filter((i) => i.health === "ONLINE").length;
     const totalCount = instances.length;

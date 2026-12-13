@@ -19,12 +19,14 @@ import type { ServerConfig } from "./config.js";
 
 export class LmStudioClient {
   private readonly baseUrl: string;
+  private readonly apiKey?: string | undefined;
   private readonly timeoutMs: number;
   private readonly fallbackChatModel: string;
   private readonly fallbackEmbedModel: string;
 
   constructor(config: ServerConfig) {
     this.baseUrl = config.baseUrl;
+    this.apiKey = config.apiKey && config.apiKey.trim().length > 0 ? config.apiKey.trim() : undefined;
     this.timeoutMs = config.timeoutMs;
     this.fallbackChatModel = config.fallbackChatModel;
     this.fallbackEmbedModel = config.fallbackEmbedModel;
@@ -34,15 +36,27 @@ export class LmStudioClient {
     return this.baseUrl;
   }
 
+  public getApiKey(): string | undefined {
+    return this.apiKey;
+  }
+
+  private buildHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    if (this.apiKey) {
+      headers["Authorization"] = `Bearer ${this.apiKey}`;
+    }
+    return headers;
+  }
+
   public async request<T>(endpoint: string, method: "GET" | "POST" = "GET", body?: unknown): Promise<T> {
     const url = `${this.baseUrl}${endpoint}`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
 
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    };
+    const headers = this.buildHeaders();
 
     const options: RequestInit = {
       method,
@@ -125,10 +139,7 @@ export class LmStudioClient {
     try {
       const options: RequestInit = {
         method,
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
+        headers: this.buildHeaders(),
         signal: controller.signal,
       };
       if (body !== undefined) {

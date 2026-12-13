@@ -711,10 +711,16 @@ export class DaemonServer {
                   ? data.persisted
                   : undefined;
 
+            const apiKey =
+              typeof data.apiKey === "string" && data.apiKey.trim().length > 0
+                ? data.apiKey.trim()
+                : undefined;
+
             const config: InstanceConfig = {
               id: data.id,
               name: data.name,
               url: data.url.replace(/\/+$/, ""),
+              apiKey,
               roles: Array.isArray(data.roles) && data.roles.length > 0 ? data.roles : ["all"],
               priority: typeof data.priority === "number" ? data.priority : 1,
               persisted: persistFlag === true ? true : undefined,
@@ -726,9 +732,10 @@ export class DaemonServer {
 
             this.pool.addOrUpdateInstance(config, { persist: persistFlag });
             await this.pool.checkInstanceHealth(config.id);
+            const { apiKey: _redactedApiKey, ...safeConfig } = config;
             this.sendJson(res, 201, {
               success: true,
-              instance: config,
+              instance: safeConfig,
               persisted: persistFlag === true,
             });
             return;

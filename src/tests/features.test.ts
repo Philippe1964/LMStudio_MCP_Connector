@@ -270,3 +270,61 @@ test("LmStudioClient detects context max tokens from LM Studio (/api/v0/models) 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Bearer apiKey authentication is sent to backend and redacted in pool reports", async () => {
+  const expectedSecret = "test-secret-bearer-token-1234";
+  let seenAuthHeader: string | undefined;
+
+  const authServer = http.createServer((req, res) => {
+    seenAuthHeader = req.headers.authorization;
+    if (req.headers.authorization !== `Bearer ${expectedSecret}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Unauthorized" }));
+      return;
+    }
+    if (req.url === "/inference/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [{ id: "qwen4-35b-a3b", context_length: 131072 }],
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => authServer.listen(0, "127.0.0.1", resolve));
+  const port = (authServer.address() as { port: number }).port;
+  const { dir, file } = makeTempPersistFile();
+
+  try {
+    const instancesJson = JSON.stringify([
+      {
+        id: "magnitude-rtx3070",
+        name: "PCRTX3070 Magnitude",
+        url: `http://127.0.0.1:${port}/inference`,
+        apiKey: expectedSecret,
+        roles: ["all"],
+        priority: 10,
+      },
+    ]);
+    const cfg = parseCliAndEnvConfig(["--instances", instancesJson, "--persist-file", file]);
+    const pool = new PoolManager(cfg);
+    try {
+      const report = await pool.forceCheckAll();
+      assert.equal(seenAuthHeader, `Bearer ${expectedSecret}`);
+      assert.equal(report.activeCount, 1);
+      assert.equal(report.instances[0]?.health, "ONLINE");
+      assert.equal(report.instances[0]?.metrics.contextMaxTokens, 131072);
+      assert.equal(report.instances[0]?.config.apiKey, undefined);
+      assert.ok(!JSON.stringify(report).includes(expectedSecret));
+    } finally {
+      pool.destroy();
+    }
+  } finally {
+    await new Promise<void>((resolve) => authServer.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

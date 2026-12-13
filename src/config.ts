@@ -12,6 +12,7 @@ import { getDefaultPersistFilePath, loadPersistedInstances } from "./persistence
 
 export interface ServerConfig {
   baseUrl: string;
+  apiKey?: string | undefined;
   fallbackChatModel: string;
   fallbackEmbedModel: string;
   timeoutMs: number;
@@ -47,10 +48,15 @@ export function parseInstancesString(raw: string): InstanceConfig[] {
           const obj = item as Record<string, unknown>;
           const url = typeof obj["url"] === "string" ? obj["url"].replace(/\/+$/, "") : "";
           if (url) {
+            const apiKey =
+              typeof obj["apiKey"] === "string" && obj["apiKey"].trim().length > 0
+                ? obj["apiKey"].trim()
+                : undefined;
             result.push({
               id: typeof obj["id"] === "string" ? obj["id"] : `instance-${i + 1}`,
               name: typeof obj["name"] === "string" ? obj["name"] : undefined,
               url,
+              apiKey,
               roles: Array.isArray(obj["roles"])
                 ? (obj["roles"] as InstanceConfig["roles"])
                 : ["all"],
