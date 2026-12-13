@@ -8,27 +8,32 @@ This document formalizes the engineering rules, specialized competencies (*Skill
 
 ## 🏛️ 1. Core Engineering Standards (`AGENTS.md`)
 
-The project adheres to strict engineering rules codified in [`AGENTS.md`](file:///e:/SourceCode/LMStudio_MCP_Connector/AGENTS.md) and continuously enforced by automated hooks.
+The project adheres to strict engineering rules codified in `AGENTS.md` and continuously enforced by automated hooks.
 
-### A. Maximized Free Local LLM Delegation
-- **Core Principle**: Cloud LLM tokens are paid and meter-billed, while local LM Studio tokens are **100% free, unlimited, and private**.
-- **Role Separation**: The cloud model acts solely as a **lightweight coordinator**. All heavy cognitive tasks (code implementation, refactoring, code quality reviews, IDE diagnostics analysis, brainstorming) are delegated to the local model via `lmstudio_chat`.
-- **Subagent Propagation**: Every defined or invoked subagent must be granted MCP tools (`enable_mcp_tools=true`) with instructions to offload workloads to LM Studio.
+### A. Centralized Zero-External-Token Delegation (Plugin-Independent)
+- **Core Principle**: Cloud LLM tokens are meter-billed, while local LM Studio pool tokens are **100% free, unlimited, and private**.
+- **Centralized Global Governance**: Place your global delegation policy in `~/.gemini/config/AGENTS.md` and a standalone global skill (`~/.gemini/config/skills/local-llm-delegation/SKILL.md`) so the rules apply unconditionally to all existing and future projects and survive plugin upgrades.
+- **Role Separation**: The cloud model acts solely as a **minimal orchestrator**. All cognitive workloads (code implementation, refactoring, diagnostics, architecture, reviews, documentation) are delegated to `lmstudio_chat` via MCP (`lmstudio-connector_lmstudio` or `lmstudio`).
+- **Strict Call Discipline**:
+  - **Omit `model`**: Never pass the `model` parameter to `lmstudio_chat` or `lmstudio_embeddings` unless explicitly requested, allowing Round-Robin and failover across heterogeneous GPUs.
+  - **Focused Parallel Prompts**: Split large tasks into compact parallel prompts with bounded `max_tokens` (`512`–`1536`).
+- **Subagent Propagation**: Every defined or invoked subagent must have `EnableMCPTools: true` and prioritize `lmstudio_chat`. The `lmstudio-connector` v2.0.0 plugin ships two ready-to-use subagents: `agents/lmstudio-code-expert.md` and `agents/lmstudio-qa-reviewer.md`.
+- **Single MCP Registration**: Register the connector MCP endpoint in **one** place (either the `lmstudio-connector` plugin's `mcp_config.json` or user `mcp_config.json`, never both) to avoid duplicate tool schemas in the system prompt.
 
 ### B. Mandatory AI Transparency & Disclosure Policy
 - Every file created or updated (TypeScript, JavaScript, Shell, PowerShell, README, Wiki pages) **MUST include an explicit AI disclosure notice** detailing the contributing models (*Google Antigravity / Gemini 3.8 Flash & Local LM Studio*).
-- Reference standard: [`.agents/rules/ai-transparency-disclosure.md`](file:///e:/SourceCode/LMStudio_MCP_Connector/.agents/rules/ai-transparency-disclosure.md).
+- Reference standard: `.agents/rules/ai-transparency-disclosure.md`.
 
 ### C. TypeScript Standards & Zero Runtime Dependencies
 - **Strict Typing**: TypeScript `strict` mode enabled, `noImplicitAny: true`, `noUncheckedIndexedAccess: true`, `exactOptionalPropertyTypes: true`. Never use `any`.
 - **Zero Third-Party Dependencies**: The core server, daemon, and client rely exclusively on native Node.js APIs (`node:http`, `node:events`, `node:readline`, `node:fs`, `node:path`, `fetch`, `AbortController`). This ensures instant startups, minimal memory footprints, and zero supply-chain CVE vulnerabilities.
 
 ### D. Automated Quality Gate & Stop Hook
-- Before concluding any turn or agent step, [`scripts/quality_gate_hook.js`](file:///e:/SourceCode/LMStudio_MCP_Connector/scripts/quality_gate_hook.js) executes automatically via the Stop Hook (`.agents/hooks.json`).
+- Before concluding any turn or agent step, `scripts/quality_gate_hook.js` executes automatically via the Stop Hook (`.agents/hooks.json`).
 - If any TypeScript compilation check (`tsc --noEmit`) or unit test fails, turn completion is blocked until all errors are resolved.
 
 ### E. Default Language Policy: English
-- **English is the mandatory default language** across all documentation, source code comments, READMEs, Wiki pages, embedded Web GUI labels, commit messages, and CLI outputs, per [`.agents/rules/english-documentation-standard.md`](file:///e:/SourceCode/LMStudio_MCP_Connector/.agents/rules/english-documentation-standard.md).
+- **English is the mandatory default language** across all documentation, source code comments, READMEs, Wiki pages, embedded Web GUI labels, commit messages, and CLI outputs, per `.agents/rules/english-documentation-standard.md`.
 
 ---
 

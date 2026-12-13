@@ -1,14 +1,7 @@
 {
   "mcpServers": {
     "lmstudio": {
-      "command": "node",
-      "args": [
-        "dist/index.js"
-      ],
-      "env": {
-        "LMSTUDIO_API_URL": "http://127.0.0.1:1234"
-      },
-      "disabled": false
+      "url": "http://127.0.0.1:9123/mcp"
     }
   }
 }

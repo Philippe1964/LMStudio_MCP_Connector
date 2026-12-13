@@ -1,4 +1,11 @@
 {
   "name": "lmstudio-connector",
-  "description": "Global LM Studio connector providing local model inference, flexible model selection, and token optimization across all projects."
+  "displayName": "LM Studio MCP Connector",
+  "description": "Global LM Studio connector providing priority local LLM inference over a dynamic pool of instances with Round-Robin routing, work-stealing queues, dedicated subagents, and zero external token waste.",
+  "version": "2.0.0",
+  "suggestedPrompts": [
+    "Check the health, queue depth, and loaded models of my local LM Studio LLM pool",
+    "Ask my local LLM via /lmstudio to review or generate code",
+    "Delegate diagnostic fixes and unit tests to my local LM Studio models"
+  ]
 }
