@@ -1,27 +1,28 @@
-# Mandatory Rule: Maximized Delegation to Free Local LM Studio LLM (Token Optimization)
+# Mandatory Rule: Maximized Delegation to Free Internal LM Studio Pool (Zero External Token Waste)
 
-This rule applies to the primary agent and **all subagents** operating within this workspace to minimize paid remote token consumption.
+This rule complements the global policy (`~/.gemini/config/AGENTS.md` and `local-llm-delegation` skill) and applies to the primary agent and **all subagents** operating within this workspace.
 
-## 1. Zero Paid Token Waste Principle
-The local model hosted on LM Studio (accessible at `http://127.0.0.1:1234` or the configured address) provides **100% free, unlimited, and confidential** inferences.
-The paid cloud model must act solely as a lightweight orchestrator and final validator.
+## 1. Zero External Token Waste Principle & Dynamic Pool
+- All internal LLM instances served by the configured MCP router provide **100% free, unlimited, and private** inference.
+- **Never hardcode** fixed node counts, backend node IPs, or model IDs: routing (Round-Robin, work-stealing queue, exponential cooldown) is handled dynamically by the connector.
+- The remote cloud model acts solely as a minimal orchestrator (file I/O, shell commands, final verification).
+- **Strict Fallback Condition**: External LLM generation is permitted **only** when `lmstudio_chat` returns `REMOTE FALLBACK REQUIRED` (`allOffline: true`).
 
-## 2. Mandatory Delegation Use Cases via `lmstudio_chat`
-The MCP tool `call_mcp_tool(ServerName="lmstudio", ToolName="lmstudio_chat")` must be queried before executing any heavy cognitive task:
+## 2. Mandatory Call Discipline via `lmstudio_chat`
+Call `call_mcp_tool(ServerName="lmstudio-connector_lmstudio", ToolName="lmstudio_chat")` (or `ServerName="lmstudio"` if registered directly) before executing cognitive tasks:
 
-1. **Code Creation & Refactoring**:
-   - Writing business logic, classes, types, handlers, and unit tests.
-   - Send the specification prompt to LM Studio and adapt its implementation to project standards.
-2. **Diagnostics Resolution & Test Failures**:
-   - When encountering compiler or linter errors (`tsc`, `eslint`, `pytest`), submit the diagnostic and snippet to LM Studio for the optimal fix.
-3. **Algorithmic & Mathematical Reasoning**:
-   - Mathematical modeling, state machine design, edge case scenarios.
-4. **Test Scenarios & Quality Reviews**:
-   - Generating exhaustive test cases and test suites.
+- **Strict `model` Omission**: NEVER pass the `model` parameter to `lmstudio_chat` or `lmstudio_embeddings` unless explicitly requested by the user.
+- **Focused Parallel Prompts**: Keep prompts compact with bounded `max_tokens` (`512`–`1536`) and parallelize independent subtasks across the pool.
+
+### Mandatory Delegation Use Cases
+1. **Code Creation & Refactoring**: Business logic, types, handlers, and unit tests.
+2. **Diagnostics Resolution & Test Failures**: Submit `tsc`, linter, or test errors with the minimal faulty snippet to `lmstudio_chat` for the optimal fix.
+3. **Algorithmic & Architecture Reasoning**: State machine design, failover/queuing strategies, and edge cases.
+4. **Test Scenarios & Documentation**: Exhaustive test suites, docstrings, and technical summaries.
 
 ## 3. Systematic Subagent Propagation
-- **MCP Enabled**: Any subagent invoked or defined must have `enable_mcp_tools=true`.
-- **Injected Directive**: Every subagent prompt must explicitly instruct querying `lmstudio_chat` for cognitive and code generation work.
+- **MCP Enabled**: Every subagent invoked or defined MUST have `EnableMCPTools: true`.
+- **Injected Directive**: Every subagent prompt must explicitly instruct querying `lmstudio_chat` (without `model`) for cognitive and code generation work.
 - **Dedicated Subagents**:
-  - `lmstudio-code-expert`: Delegated algorithmic and heavy code generation.
+  - `lmstudio-code-expert`: Delegated algorithmic and code generation.
   - `lmstudio-qa-reviewer`: IDE diagnostic auditing and automated fixes.

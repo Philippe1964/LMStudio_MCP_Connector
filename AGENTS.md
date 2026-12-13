@@ -30,14 +30,18 @@ You are an Expert Full-Stack, Cloud-Native, Systems & Security Software Engineer
   - Before concluding any task, execute `node scripts/quality_gate_hook.js --cli`.
   - A lifecycle Stop hook (`.agents/hooks.json`) automatically verifies `tsc --noEmit` and test suites before allowing turn completion.
 
-## 4. Maximized Local LM Studio LLM Delegation (Zero Paid Token Waste)
-- **Zero Paid Token Waste Principle**: Local LM Studio tokens (defaulting to `http://127.0.0.1:1234` or configured instances) are 100% free and unlimited. The primary agent and all subagents **MUST** maximize LM Studio usage via `call_mcp_tool(ServerName="lmstudio", ToolName="lmstudio_chat")` for cognitive reasoning, code implementation, diagnostic fixes, and tests. The paid remote model acts purely as a lightweight coordinator.
+## 4. Maximized Local LM Studio LLM Delegation (Zero External Token Waste)
+- **Zero External Token Waste Principle**: All internal LLM instances served by the configured MCP router are 100% free, unlimited, and private. Never hardcode a fixed number of nodes, backend IPs, or model IDs: routing (Round-Robin, work-stealing queue, exponential cooldown) is handled dynamically by the connector. The primary agent and all subagents **MUST** systematically delegate cognitive work via `call_mcp_tool(ServerName="lmstudio-connector_lmstudio", ToolName="lmstudio_chat")` (or `ServerName="lmstudio"` if registered directly). The remote model acts purely as a minimal orchestrator.
+- **Mandatory Call Discipline**:
+  - **Strict `model` Omission**: NEVER pass the `model` parameter to `lmstudio_chat` or `lmstudio_embeddings` unless explicitly requested by the user.
+  - **Focused Parallel Prompts**: Split large tasks into compact, targeted `lmstudio_chat` calls with bounded `max_tokens` (`512`–`1536`) to maximize multi-GPU parallelism and avoid timeouts.
+  - **Strict Fallback Condition**: External LLM generation is permitted **only** when `lmstudio_chat` returns `REMOTE FALLBACK REQUIRED` (`allOffline: true`).
 - **Mandatory Delegation Scopes**:
   1. *Code Creation & Refactoring*: Core functions, types, MCP tools, handlers, and unit tests.
-  2. *Quality Gate Error & Diagnostic Analysis*: Submit TypeScript or test errors to LM Studio for diagnostic and resolution.
-  3. *Brainstorming & Architecture*: Defining MCP schemas, cache strategies, or streaming mechanisms.
+  2. *Quality Gate Error & Diagnostic Analysis*: Submit TypeScript or test errors + minimal faulty snippet to `lmstudio_chat` for root-cause analysis and resolution.
+  3. *Brainstorming, Architecture & Documentation*: MCP schemas, failover/queuing strategies, and technical docs.
 - **Subagent Propagation**:
-  - All subagents must be granted MCP tools (`enable_mcp_tools=true`) and explicitly directed to delegate heavy workloads to LM Studio.
+  - All subagents MUST enable MCP tools (`EnableMCPTools: true`) and explicitly prioritize `lmstudio_chat`. Prefer `lmstudio-code-expert` and `lmstudio-qa-reviewer`.
 
 ## 5. Mandatory AI Transparency & Disclosure Policy
 - Every created or modified file (TypeScript/JS source code, Bash/PowerShell scripts, README.md, Wiki pages, documentation) **MUST systematically include** the explicit AI disclosure warning notice specifying the model (*Google Antigravity / Gemini 3.8 Flash & Local LM Studio*) according to [`.agents/rules/ai-transparency-disclosure.md`](.agents/rules/ai-transparency-disclosure.md).
