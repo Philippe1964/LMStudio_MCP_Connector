@@ -154,11 +154,14 @@ test("PoolManager records structured failover and all_offline logs", async () =>
     });
 
     const logsAfterFailover = pool.getLogs();
-    assert.equal(logsAfterFailover.length, 1);
-    assert.equal(logsAfterFailover[0]?.event, "failover");
-    assert.equal(logsAfterFailover[0]?.instanceId, "instance-1");
-    assert.equal(logsAfterFailover[0]?.failoverToInstanceId, "instance-2");
-    assert.ok(logsAfterFailover[0]?.message.includes("ECONNREFUSED"));
+    assert.equal(logsAfterFailover.length, 2);
+    assert.equal(logsAfterFailover[0]?.event, "failover_succeeded");
+    assert.equal(logsAfterFailover[0]?.instanceId, "instance-2");
+    assert.ok(logsAfterFailover[0]?.message.includes("instance-1"));
+    assert.equal(logsAfterFailover[1]?.event, "failover");
+    assert.equal(logsAfterFailover[1]?.instanceId, "instance-1");
+    assert.equal(logsAfterFailover[1]?.failoverToInstanceId, "instance-2");
+    assert.ok(logsAfterFailover[1]?.message.includes("ECONNREFUSED"));
     assert.ok(pool.getInstance("instance-1")?.metrics.lastError?.includes("ECONNREFUSED"));
 
     // 2. Total failure -> all_offline

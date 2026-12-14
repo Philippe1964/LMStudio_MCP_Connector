@@ -809,6 +809,20 @@ export class PoolManager extends EventEmitter {
           }
         }
 
+        if (errors.length > 0) {
+          const failedIds = errors.map((e) => e.instanceId).join(", ");
+          this.recordLog({
+            level: "info",
+            event: "failover_succeeded",
+            instanceId: instance.config.id,
+            instanceName: instance.config.name,
+            url: instance.config.url,
+            role,
+            message: `Failover retry succeeded for ${role} request after ${errors.length} failed attempt(s) on [${failedIds}].`,
+            latencyMs: latency,
+          });
+        }
+
         return result;
       } catch (err: unknown) {
         const latency = Date.now() - startTime;

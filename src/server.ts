@@ -8,6 +8,7 @@
  */
 
 import readline from "node:readline";
+import { DEFAULT_PROXY_TIMEOUT_MS } from "./config.js";
 import type { LmStudioClient } from "./lmstudio-client.js";
 import type { PoolManager } from "./pool-manager.js";
 import { MCP_TOOLS, executeTool } from "./tools.js";
@@ -21,12 +22,21 @@ import type {
 export class McpServer {
   private readonly target: LmStudioClient | PoolManager;
   private daemonUrl: string | null = null;
+  private proxyTimeoutMs: number;
   private inFlightCount = 0;
   private isClosed = false;
 
-  constructor(target: LmStudioClient | PoolManager, daemonUrl?: string | null) {
+  constructor(
+    target: LmStudioClient | PoolManager,
+    daemonUrl?: string | null,
+    proxyTimeoutMs?: number
+  ) {
     this.target = target;
     this.daemonUrl = daemonUrl ?? null;
+    this.proxyTimeoutMs =
+      typeof proxyTimeoutMs === "number" && Number.isFinite(proxyTimeoutMs) && proxyTimeoutMs > 0
+        ? Math.floor(proxyTimeoutMs)
+        : DEFAULT_PROXY_TIMEOUT_MS;
   }
 
   public getTarget(): LmStudioClient | PoolManager {
@@ -39,6 +49,16 @@ export class McpServer {
 
   public getDaemonUrl(): string | null {
     return this.daemonUrl;
+  }
+
+  public setProxyTimeoutMs(ms: number): void {
+    if (Number.isFinite(ms) && ms > 0) {
+      this.proxyTimeoutMs = Math.floor(ms);
+    }
+  }
+
+  public getProxyTimeoutMs(): number {
+    return this.proxyTimeoutMs;
   }
 
   public static async probeDaemon(url: string, timeoutMs = 300): Promise<boolean> {
@@ -61,7 +81,7 @@ export class McpServer {
     if (this.daemonUrl) {
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 60000);
+        const timer = setTimeout(() => controller.abort(), this.proxyTimeoutMs);
         const res = await fetch(`${this.daemonUrl}/mcp`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },

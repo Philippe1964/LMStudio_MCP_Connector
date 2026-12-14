@@ -16,6 +16,7 @@ export interface ServerConfig {
   fallbackChatModel: string;
   fallbackEmbedModel: string;
   timeoutMs: number;
+  proxyTimeoutMs?: number | undefined;
   daemon: boolean;
   daemonPort: number;
   daemonUrl?: string | undefined;
@@ -37,6 +38,7 @@ export const DEFAULT_BASE_URL = "http://127.0.0.1:1234";
 export const DEFAULT_FALLBACK_CHAT_MODEL = "default";
 export const DEFAULT_FALLBACK_EMBED_MODEL = "text-embedding-nomic-embed-text-v1.5";
 export const DEFAULT_TIMEOUT_MS = 60000;
+export const DEFAULT_PROXY_TIMEOUT_MS = 300000;
 export const DEFAULT_DAEMON_PORT = 9123;
 export const DEFAULT_HEALTH_CHECK_INTERVAL_MS = 15000;
 export const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
@@ -133,6 +135,15 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
   let timeoutMs = process.env.LMSTUDIO_TIMEOUT_MS
     ? parseInt(process.env.LMSTUDIO_TIMEOUT_MS, 10)
     : DEFAULT_TIMEOUT_MS;
+  let explicitProxyTimeoutMs = process.env.LMSTUDIO_PROXY_TIMEOUT_MS
+    ? parseInt(process.env.LMSTUDIO_PROXY_TIMEOUT_MS, 10)
+    : undefined;
+  if (
+    explicitProxyTimeoutMs !== undefined &&
+    (Number.isNaN(explicitProxyTimeoutMs) || explicitProxyTimeoutMs < 1)
+  ) {
+    explicitProxyTimeoutMs = undefined;
+  }
   let daemon =
     process.env.LMSTUDIO_DAEMON === "true" ||
     process.env.LMSTUDIO_DAEMON === "1";
@@ -276,6 +287,14 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
     } else if (arg.startsWith("--persist-file=")) {
       persistFilePath = arg.split("=")[1] ?? persistFilePath;
     }
+    // Proxy timeout flag: --proxy-timeout <ms>
+    else if (arg === "--proxy-timeout" && argv[i + 1]) {
+      const parsed = parseInt(argv[++i]!, 10);
+      if (!Number.isNaN(parsed) && parsed > 0) explicitProxyTimeoutMs = parsed;
+    } else if (arg.startsWith("--proxy-timeout=")) {
+      const parsed = parseInt(arg.split("=")[1] ?? "", 10);
+      if (!Number.isNaN(parsed) && parsed > 0) explicitProxyTimeoutMs = parsed;
+    }
     // Timeout flags: --timeout, -t
     else if ((arg === "--timeout" || arg === "-t") && argv[i + 1]) {
       const parsed = parseInt(argv[++i]!, 10);
@@ -315,11 +334,17 @@ export function parseCliAndEnvConfig(argv: string[] = process.argv.slice(2)): Se
     });
   }
 
+  // Align proxy timeout to accommodate multi-instance failover + queue wait unless explicitly overridden
+  const proxyTimeoutMs =
+    explicitProxyTimeoutMs ??
+    Math.max(DEFAULT_PROXY_TIMEOUT_MS, timeoutMs * Math.max(2, instances.length) + queueTimeoutMs);
+
   return {
     baseUrl,
     fallbackChatModel,
     fallbackEmbedModel,
     timeoutMs,
+    proxyTimeoutMs,
     daemon,
     daemonPort,
     daemonUrl,

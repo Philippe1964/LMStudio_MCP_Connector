@@ -420,3 +420,41 @@ test("PoolManager probes HALF_OPEN instance after cooldown instead of starving i
   pool.destroy();
 });
 
+test("PoolManager records explicit failover_succeeded log when retry succeeds on an already-ONLINE peer", async () => {
+  const json = JSON.stringify([
+    { id: "gpu-a", url: "http://10.0.0.1:1234", roles: ["chat"], priority: 2 },
+    { id: "gpu-b", url: "http://10.0.0.2:1234", roles: ["chat"], priority: 1 },
+  ]);
+  const config = parseCliAndEnvConfig(["--instances", json]);
+  const pool = new PoolManager(config);
+
+  const gpuA = pool.getInstance("gpu-a")!;
+  const gpuB = pool.getInstance("gpu-b")!;
+  gpuA.health = "ONLINE";
+  gpuB.health = "ONLINE";
+
+  const result = await pool.executeWithFailover("chat", async (_client, inst) => {
+    if (inst.config.id === "gpu-a") {
+      throw new Error("Simulated HTTP 500 on gpu-a");
+    }
+    return "recovered-on-gpu-b";
+  });
+
+  assert.equal(result, "recovered-on-gpu-b");
+
+  const logs = pool.getLogs(10);
+  const succeededLog = logs.find((l) => l.event === "failover_succeeded");
+  const failoverLog = logs.find((l) => l.event === "failover");
+
+  assert.ok(failoverLog, "expected failover warn log to be recorded");
+  assert.equal(failoverLog.instanceId, "gpu-a");
+  assert.equal(failoverLog.failoverToInstanceId, "gpu-b");
+
+  assert.ok(succeededLog, "expected explicit failover_succeeded info log to be recorded");
+  assert.equal(succeededLog.level, "info");
+  assert.equal(succeededLog.instanceId, "gpu-b");
+  assert.ok(succeededLog.message.includes("gpu-a"));
+
+  pool.destroy();
+});
+

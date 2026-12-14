@@ -182,6 +182,7 @@ export type FailoverLogLevel = "error" | "warn" | "info";
 export type FailoverLogEvent =
   | "request_failed"
   | "failover"
+  | "failover_succeeded"
   | "circuit_open"
   | "cooldown_started"
   | "queue_timeout"

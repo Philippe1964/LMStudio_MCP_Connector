@@ -8,6 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { McpServer } from "../server.js";
+import { DEFAULT_PROXY_TIMEOUT_MS, parseCliAndEnvConfig } from "../config.js";
 import { LmStudioClient } from "../lmstudio-client.js";
 import type { JsonRpcResponseSuccess, JsonRpcRequest } from "../types.js";
 
@@ -123,4 +124,25 @@ test("McpServer forwards RPC requests to daemonUrl when configured", async () =>
   } finally {
     await new Promise<void>((resolve) => mockDaemon.close(() => resolve()));
   }
+});
+
+test("McpServer aligns proxy timeout with config and supports explicit override", () => {
+  const fakeClient = {} as unknown as LmStudioClient;
+
+  const defaultServer = new McpServer(fakeClient, "http://127.0.0.1:9123");
+  assert.equal(defaultServer.getProxyTimeoutMs(), DEFAULT_PROXY_TIMEOUT_MS);
+
+  const customServer = new McpServer(fakeClient, "http://127.0.0.1:9123", 420000);
+  assert.equal(customServer.getProxyTimeoutMs(), 420000);
+
+  const scaledConfig = parseCliAndEnvConfig([
+    "--instances",
+    "http://10.0.0.1:1234,http://10.0.0.2:1234,http://10.0.0.3:1234",
+    "--timeout",
+    "120000",
+  ]);
+  assert.equal(scaledConfig.proxyTimeoutMs, 480000);
+
+  const explicitConfig = parseCliAndEnvConfig(["--proxy-timeout", "180000"]);
+  assert.equal(explicitConfig.proxyTimeoutMs, 180000);
 });
