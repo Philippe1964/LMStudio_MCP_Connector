@@ -57,6 +57,13 @@ export class AllInstancesUnavailableError extends Error {
 
 export interface ManagedInstance extends InstanceRuntimeState {
   client: LmStudioClient;
+  /**
+   * True when the instance suffered an actual inference failure and must pass
+   * HALF_OPEN progressive recovery before returning to full ONLINE capacity.
+   * Pure health-check outages (such as a cold-boot startup race) leave this
+   * false so the instance promotes directly to ONLINE once reachable.
+   */
+  pendingInferenceRecovery: boolean;
 }
 
 export interface ExecuteOptions {
@@ -259,6 +266,7 @@ export class PoolManager extends EventEmitter {
       metrics,
       consecutiveFailures: 0,
       client,
+      pendingInferenceRecovery: false,
     };
 
     this.instances.set(instConfig.id, managed);
@@ -310,6 +318,7 @@ export class PoolManager extends EventEmitter {
           maxConsecutiveFailures: this.config.maxConsecutiveFailures,
         });
         existing.health = "UNKNOWN";
+        existing.pendingInferenceRecovery = false;
         existing.consecutiveFailures = 0;
         existing.metrics.cooldownUntil = undefined;
         existing.metrics.consecutiveSuccesses = 0;
@@ -391,8 +400,14 @@ export class PoolManager extends EventEmitter {
       return 1;
     }
     if (inst.health === "ONLINE") return 4;
+    if (inst.health === "HALF_OPEN") {
+      // Eligible HALF_OPEN instances (outside cooldown and pacing delay) share tier 4
+      // so they receive probe traffic instead of being starved by idle ONLINE peers.
+      // They remain throttled to maxConcurrency = 1 and halfOpenPacingMs.
+      return this.isInPacingDelay(inst, now) ? 2 : 4;
+    }
     if (inst.health === "UNKNOWN") return 3;
-    if (inst.health === "HALF_OPEN" || inst.health === "DEGRADED") return 2;
+    if (inst.health === "DEGRADED") return 2;
     return 0; // OFFLINE
   }
 
@@ -775,6 +790,7 @@ export class PoolManager extends EventEmitter {
           instance.health = "HALF_OPEN";
         } else {
           instance.health = "ONLINE";
+          instance.pendingInferenceRecovery = false;
           if (
             previousHealth === "OFFLINE" ||
             previousHealth === "DEGRADED" ||
@@ -799,6 +815,7 @@ export class PoolManager extends EventEmitter {
         const errMsg = err instanceof Error ? err.message : String(err);
         instance.metrics.failedRequests++;
         instance.consecutiveFailures++;
+        instance.pendingInferenceRecovery = true;
         instance.metrics.consecutiveSuccesses = 0;
         instance.metrics.lastError = errMsg;
         instance.metrics.lastErrorAt = Date.now();
@@ -926,19 +943,37 @@ export class PoolManager extends EventEmitter {
         }
 
         if (previousHealth === "OFFLINE" || previousHealth === "DEGRADED") {
-          instance.health = "HALF_OPEN";
-          instance.metrics.consecutiveSuccesses = 0;
-          this.recordLog({
-            level: "info",
-            event: "recovered",
-            instanceId: instance.config.id,
-            instanceName: instance.config.name,
-            url: instance.config.url,
-            message: `Health check reachable (${health.activeModelsCount} model(s) loaded); entering HALF_OPEN progressive recovery.`,
-            latencyMs: health.latencyMs,
-          });
+          if (!instance.pendingInferenceRecovery) {
+            instance.health = "ONLINE";
+            instance.consecutiveFailures = 0;
+            instance.metrics.consecutiveSuccesses = 0;
+            instance.metrics.lastError = undefined;
+            instance.metrics.lastErrorAt = undefined;
+            this.recordLog({
+              level: "info",
+              event: "recovered",
+              instanceId: instance.config.id,
+              instanceName: instance.config.name,
+              url: instance.config.url,
+              message: `Health check reachable (${health.activeModelsCount} model(s) loaded) with no pending inference failure; marked ONLINE.`,
+              latencyMs: health.latencyMs,
+            });
+          } else {
+            instance.health = "HALF_OPEN";
+            instance.metrics.consecutiveSuccesses = 0;
+            this.recordLog({
+              level: "info",
+              event: "recovered",
+              instanceId: instance.config.id,
+              instanceName: instance.config.name,
+              url: instance.config.url,
+              message: `Health check reachable (${health.activeModelsCount} model(s) loaded); entering HALF_OPEN progressive recovery.`,
+              latencyMs: health.latencyMs,
+            });
+          }
         } else if (previousHealth === "UNKNOWN") {
           instance.health = "ONLINE";
+          instance.pendingInferenceRecovery = false;
           instance.consecutiveFailures = 0;
           instance.metrics.lastError = undefined;
           instance.metrics.lastErrorAt = undefined;

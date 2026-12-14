@@ -323,3 +323,100 @@ test("PoolManager rotates sequential requests across healthy instances in round-
   pool.destroy();
 });
 
+test("PoolManager promotes cold-boot health-check outages directly to ONLINE once reachable", async () => {
+  const json = JSON.stringify([
+    { id: "booting-gpu", url: "http://10.0.0.1:1234", roles: ["all"], priority: 2 },
+  ]);
+  const config = parseCliAndEnvConfig(["--instances", json]);
+  const pool = new PoolManager(config);
+  const inst = pool.getInstance("booting-gpu")!;
+
+  let reachable = false;
+  inst.client.checkHealth = async () =>
+    reachable
+      ? {
+          status: "ONLINE",
+          endpoint: inst.config.url,
+          latencyMs: 4,
+          activeModelsCount: 1,
+          modelNames: ["gemma-4"],
+        }
+      : {
+          status: "OFFLINE",
+          endpoint: inst.config.url,
+          latencyMs: 10,
+          activeModelsCount: 0,
+          modelNames: [],
+          error: "fetch failed",
+        };
+
+  // Fail health checks during boot (0 inference failures)
+  await pool.checkInstanceHealth("booting-gpu");
+  await pool.checkInstanceHealth("booting-gpu");
+  await pool.checkInstanceHealth("booting-gpu");
+  assert.equal(inst.health, "OFFLINE");
+  assert.equal(inst.consecutiveFailures, 3);
+  assert.equal(inst.metrics.lastError, "fetch failed");
+
+  // Backend finishes booting -> must promote directly to ONLINE and clear stale boot error
+  reachable = true;
+  await pool.checkInstanceHealth("booting-gpu");
+  assert.equal(inst.health, "ONLINE");
+  assert.equal(inst.consecutiveFailures, 0);
+  assert.equal(inst.metrics.lastError, undefined);
+  assert.equal(inst.metrics.lastErrorAt, undefined);
+
+  pool.destroy();
+});
+
+test("PoolManager probes HALF_OPEN instance after cooldown instead of starving it behind an idle ONLINE peer", async () => {
+  const json = JSON.stringify([
+    { id: "flaky-gpu", url: "http://10.0.0.1:1234", roles: ["all"], priority: 2, maxConcurrency: 2 },
+    { id: "stable-gpu", url: "http://10.0.0.2:1234", roles: ["all"], priority: 1, maxConcurrency: 2 },
+  ]);
+  const config = parseCliAndEnvConfig(["--instances", json]);
+  config.cooldownBaseMs = 60;
+  config.cooldownMaxMs = 240;
+  config.halfOpenPacingMs = 0;
+
+  const pool = new PoolManager(config);
+  const flaky = pool.getInstance("flaky-gpu")!;
+  const stable = pool.getInstance("stable-gpu")!;
+  flaky.health = "ONLINE";
+  stable.health = "ONLINE";
+
+  // 1. Trigger a real inference failure on flaky-gpu -> fails over to stable-gpu and starts cooldown
+  await pool.executeWithFailover("chat", async (_client, inst) => {
+    if (inst.config.id === "flaky-gpu") {
+      throw new Error("Inference crash");
+    }
+    return "from-stable";
+  });
+  assert.equal(flaky.health, "DEGRADED");
+  assert.equal(flaky.pendingInferenceRecovery, true);
+
+  // 2. Wait for cooldown expiry -> transitions to HALF_OPEN
+  await new Promise((r) => setTimeout(r, 85));
+  assert.equal(flaky.health, "HALF_OPEN");
+
+  // 3. Subsequent sequential requests must probe flaky-gpu (even while stable-gpu is ONLINE & idle)
+  //    and promote flaky-gpu back to ONLINE after 2 successful probes
+  const handledBy: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    await pool.executeWithFailover("chat", async (_client, inst) => {
+      handledBy.push(inst.config.id);
+      return "ok";
+    });
+  }
+
+  assert.ok(
+    handledBy.filter((id) => id === "flaky-gpu").length >= 2,
+    `expected flaky-gpu to receive at least 2 recovery probes, got: ${handledBy.join(", ")}`
+  );
+  assert.equal(flaky.health, "ONLINE");
+  assert.equal(flaky.pendingInferenceRecovery, false);
+  assert.equal(pool.getEffectiveMaxConcurrency(flaky), 2);
+
+  pool.destroy();
+});
+

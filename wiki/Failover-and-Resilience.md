@@ -9,10 +9,12 @@ Resilience is a foundational principle of **LM Studio MCP Connector v2.0**. Pair
 ```mermaid
 stateDiagram-v2
     [*] --> ONLINE: Startup / First probe OK
-    ONLINE --> DEGRADED: First HTTP error or timeout (Exponential Cooldown starts)
+    [*] --> OFFLINE: Cold-boot health checks fail (0 inference failures)
+    OFFLINE --> ONLINE: Reachable with no pending inference failure
+    ONLINE --> DEGRADED: First inference error or timeout (Exponential Cooldown starts)
     DEGRADED --> OFFLINE: 3 consecutive failures (Circuit Breaker opens + Cooldown)
     DEGRADED --> HALF_OPEN: Cooldown expires
-    OFFLINE --> HALF_OPEN: Cooldown expires (or health probe after cooldown)
+    OFFLINE --> HALF_OPEN: Cooldown expires / health probe after inference failure
     HALF_OPEN --> ONLINE: 2 consecutive successful inferences
     HALF_OPEN --> OFFLINE: Inference fails again (Cooldown doubles)
     OFFLINE --> [*]: Manual removal
@@ -34,11 +36,13 @@ When a request executes (`executeWithFailover`):
 
 ## 2. Exponential Cooldown, `HALF_OPEN` Recovery & Ping Separation
 
-- **Exponential Backoff Cooldown**: Each consecutive failure delays re-admission to that instance (`15s → 30s → 60s → 120s`, configurable via `LMSTUDIO_COOLDOWN_BASE_MS` and `LMSTUDIO_COOLDOWN_MAX_MS`). While in cooldown, incoming traffic is routed exclusively to healthy equivalent instances.
-- **Progressive `HALF_OPEN` Recovery**: Once cooldown expires, the instance transitions to `HALF_OPEN`:
+- **Exponential Backoff Cooldown**: Each consecutive inference failure delays re-admission to that instance (`15s → 30s → 60s → 120s`, configurable via `LMSTUDIO_COOLDOWN_BASE_MS` and `LMSTUDIO_COOLDOWN_MAX_MS`). While in cooldown, incoming traffic is routed exclusively to healthy equivalent instances.
+- **Cold-Boot Health-Check Recovery**: If an instance fails only background health checks (e.g., the connector starts before a workstation or LLM backend finishes booting, with no pending inference failure), it promotes directly to `ONLINE` and clears stale startup errors as soon as the health check succeeds.
+- **Progressive `HALF_OPEN` Recovery (Anti-Starvation)**: Once an inference-failure cooldown expires, the instance transitions to `HALF_OPEN`:
   - Effective concurrency is strictly capped to `1` (`maxConcurrency = 1`).
   - Admission pacing (`LMSTUDIO_HALF_OPEN_PACING_MS`, default `3000 ms`) prevents flooding the recovering GPU with bursts.
-  - Full `ONLINE` status is restored only after **2 consecutive successful inferences**.
+  - Outside cooldown and pacing delay, `HALF_OPEN` instances share top availability priority with `ONLINE` peers so they receive probe traffic in rotation instead of being permanently starved by idle `ONLINE` nodes.
+  - Full `ONLINE` status is restored after **2 consecutive successful inferences**.
 - **Separated Health Ping vs. Inference Latency**:
   - Background `/v1/models` health probes measure `pingLatencyMs` and update loaded model metadata, **without** resetting active failure cooldowns or overwriting real inference EMA latency (`inferenceLatencyMs`).
 
